@@ -1,0 +1,563 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["requests==2.34.2", "jsonschema==4.26.0"]
+# ///
+"""portalquery.just.ro (Portal instantelor) read-only SOAP client: cached, rate-limited, JSON envelope."""
+from contextlib import closing
+import argparse, datetime, email.utils, fcntl, hashlib, html, json, os, re, sqlite3, sys, tempfile, time
+import urllib.robotparser
+import xml.etree.ElementTree as ET
+import requests
+
+from justro_shape import ENUMS, ENUM_VALIDATOR, NS, OPERATIONS, SOAP, WSDL, XSD, missing_optional, schema_errors, soap_records
+
+URL = "http://portalquery.just.ro/query.asmx"
+HOME = os.environ.get("JUSTRO_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "justro-cli")
+VERSION = "2.1.0"
+UA = f"justro-cli/{VERSION} (read-only)"
+_db = []
+
+
+def db():  # lazy so that `doctor` and --help create nothing
+    if not _db:
+        os.makedirs(f"{HOME}/raw", exist_ok=True)
+        _db.append(sqlite3.connect(f"{HOME}/cache.sqlite"))
+        _db[0].execute("create table if not exists c(k text primary key, op text, params text, ts text, file text)")
+    return _db[0]
+
+
+class Failure(Exception):
+    def __init__(self, message, kind, code, retryable=False, next_step=None, *, field=None):
+        super().__init__(message)
+        self.kind, self.code, self.retryable = kind, code, retryable
+        self.next_step = next_step
+        self.field = field
+
+
+def show(data):
+    for d in data.get("dosare", []):
+        print(d["numar"], d["institutie"], d["departament"] or "", (d["data"] or "")[:10], d["categorie"], "|", d["stadiu"], "|", d["obiect"])
+        print("   parti:", "; ".join(f'{p["nume"]} ({p["calitate"]})' for p in d["parti"]))
+        for s in d["sedinte"]:
+            print("   sedinta", (s["data"] or "")[:10], s["solutie"] or "", "|", (s["solutieSumar"] or "")[:160].replace("\n", " "), "|", s["documentSedinta"] or "", s["numarDocument"] or "")
+        for c in d["caiAtac"]:
+            print("   cale de atac", (c.get("dataDeclarare") or "")[:10], c.get("tipCaleAtac"), "|", (c.get("parteDeclaratoare") or "").strip(" ,"))
+    for s in data.get("sedinte", []):
+        print((s["data"] or "")[:10], s.get("ora"), s.get("departament"), "complet", s.get("complet"), "|", ", ".join(f'{d["numar"]} ({d.get("stadiuProcesualNume")})' for d in s.get("dosare") or []))
+    if "values" in data:
+        print("\n".join(data["values"]))
+    if "checks" in data:
+        print("COMMAND       STATUS REASON")
+    for check in data.get("checks", []):
+        print(f'{check["command"]:<13} {check["status"]:<5} {check["reason"]}')
+    if "exit_codes" in data:  # doctor
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+    if data.get("note"):
+        print(data["note"], file=sys.stderr)
+
+
+NEXT = {"drift": "check the named field against the portal response before trusting this command; report the changed field",
+        "usage": "run `justro --help` or `justro <command> --help`",
+        "blocked": "stop: the service or robots.txt refused. Do not retry before the cool-down in `justro doctor --json` (cooldown) ends",
+        "network": "retry later; `justro doctor --live` makes one robots.txt request to test the connection",
+        "http": "the service answered unexpectedly; retry once later, if it repeats the service changed",
+        "soap_fault": "read the SOAP fault; verify any court code with `justro nomenclator` before changing the query",
+        "error": "run `justro doctor --json` and read the message"}
+
+
+def out(ok, data=None, error=None, code=0, json_out=True, outcome=None, warnings=()):
+    if error:  # complete the error object (read-only CLI: nothing is ever written upstream)
+        kind = error.get("code", "error")
+        error = {"code": kind, "message": error["message"], "retryable": error.get("retryable", False), "write_happened": False, "next_step": error.get("next_step") or NEXT.get(kind, NEXT["error"])}
+    env = {"schema_version": 2, "ok": ok, "outcome": outcome or ("ok" if ok else error["code"]), "exit_code": code, "data": data, "error": error}
+    if warnings:
+        env["warnings"] = warnings
+    if json_out:
+        print(json.dumps(env, ensure_ascii=False, indent=1))
+    elif ok:
+        show(data)
+    else:
+        if data is not None:
+            show(data)
+        print(error["message"], file=sys.stderr)
+    sys.exit(code)
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def body(op, p):
+    def t(n, v, nil=False):
+        return f'<{n} xsi:nil="true"/>' if v is None and nil else ("" if v is None else f"<{n}>{esc(v)}</{n}>")
+    if op.startswith("CautareDosare"):
+        b = t("numarDosar", p.get("nr")) + t("obiectDosar", p.get("obiect")) + t("numeParte", p.get("parte")) + t("institutie", p.get("inst"), 1) + t("dataStart", p.get("start"), 1) + t("dataStop", p.get("stop"), 1)
+        if op == "CautareDosare2":
+            b += t("dataUltimaModificareStart", p.get("mstart"), 1) + t("dataUltimaModificareStop", p.get("mstop"), 1)
+    else:
+        b = t("dataSedinta", p["day"]) + t("institutie", p["inst"])
+    return ('<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+            'xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>' f'<{op} xmlns="{NS}">{b}</{op}></soap:Body></soap:Envelope>')
+
+
+COOLDOWN = f"{HOME}/cooldown.json"
+
+
+def retry_after(headers, default):
+    """Retry-After in seconds (delta or HTTP-date), else default."""
+    value = (headers.get("Retry-After") or "").strip()
+    if value.isdigit():
+        return int(value)
+    try:
+        return max(0, int(email.utils.parsedate_to_datetime(value).timestamp() - time.time()))
+    except (TypeError, ValueError, IndexError):
+        return default
+
+
+def blocked(message, headers=None, default=6 * 3600):
+    """Terminal refusal: write the cool-down every later run honours, then halt (exit 5)."""
+    until = time.time() + retry_after(headers or {}, default)
+    os.makedirs(HOME, exist_ok=True)
+    save(COOLDOWN, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}))
+    return Failure(f"{message}; cool-down until {stamp(until)}", "blocked", 5)
+
+
+CHALLENGE_MARKERS = (b"/cdn-cgi/challenge-platform/", b"<title>Just a moment", b"captcha-delivery.com", b"g-recaptcha", b"h-captcha")
+
+
+def challenged(r):
+    """A bot challenge is a block whatever the status code (Cloudflare header, Cloudflare/DataDome/captcha body)."""
+    head = r.content[:8192]
+    return r.headers.get("cf-mitigated", "").lower() == "challenge" or any(m in head for m in CHALLENGE_MARKERS)
+
+
+def pace(delay=0):
+    os.makedirs(HOME, exist_ok=True)
+    with open(f"{HOME}/request-clock", "a+") as clock:
+        fcntl.flock(clock, fcntl.LOCK_EX)  # the clock lock also guards the cool-down check across processes
+        if os.path.exists(COOLDOWN):
+            cool = json.load(open(COOLDOWN))
+            if cool["until"] > time.time():
+                raise Failure(f"portalquery.just.ro is cooling down until {cool['until_utc']} ({cool['reason']})", "blocked", 5)
+        clock.seek(0)
+        last = float(clock.read() or 0)
+        time.sleep(max(0, last + max(delay, 10) - time.time()))
+        clock.seek(0)
+        clock.truncate()
+        clock.write(str(time.time()))
+
+
+def save(path, content):
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), mode="w", encoding="utf-8", delete=False) as tmp:
+        try:
+            tmp.write(content)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
+
+def robots_ok(url, force=False):
+    """RFC 9309: 404/410 = everything allowed; any other failure = stop. Cached 24 h."""
+    f = f"{HOME}/robots.txt"
+    if force or not (os.path.exists(f) and time.time() - os.path.getmtime(f) < 86400):
+        pace()
+        try:
+            # The official portal serves HTTP and the HTTPS WSDL returns 525.
+            r = requests.get(URL.rsplit("/", 1)[0] + "/robots.txt", timeout=30, headers={"User-Agent": UA}, allow_redirects=False)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
+        except requests.RequestException as e:
+            raise Failure(f"robots.txt unreachable: {e}", "network", 4, True) from e
+        if r.status_code in (401, 403, 429) or challenged(r):  # never cache a challenge page as rules
+            raise blocked(f"robots.txt HTTP {r.status_code}{' challenge' if challenged(r) else ''}", r.headers, 3600 if r.status_code == 429 else 6 * 3600)
+        if r.status_code not in (200, 404, 410):
+            raise Failure(f"robots.txt HTTP {r.status_code}, stop", "http", 4, r.status_code >= 500)
+        save(f, r.text if r.status_code == 200 else "")
+    rp = urllib.robotparser.RobotFileParser()
+    rp.parse(open(f, encoding="utf-8").read().splitlines())
+    if not rp.can_fetch(UA, url):
+        raise Failure("robots.txt disallows the requested URL", "blocked", 5,
+                      next_step="stop: the requested URL is disallowed; use `justro doctor --json` to inspect the 24-hour robots.txt cache")
+    return rp.crawl_delay(UA) or 0
+
+
+def call(op, p, max_age=86400, *, warnings=None, attempts=4):
+    k = hashlib.sha256((op + json.dumps(p, sort_keys=True)).encode()).hexdigest()
+    r = db().execute("select file,ts from c where k=?", (k,)).fetchone()
+    if r and os.path.exists(r[0]) and time.time() - os.path.getmtime(r[0]) < max_age:
+        return parse_response(op, open(r[0], encoding="utf-8").read(), warnings), r[1]
+    delay = robots_ok(URL + "?WSDL" if op == "WSDL" else URL)
+    for a in range(attempts):  # exponential backoff on 5xx (not SOAP faults) and network errors; 401/403/429 halt
+        pace(delay)
+        try:
+            if op == "WSDL":
+                # The official portal serves HTTP and the HTTPS WSDL returns 525.
+                x = requests.get(URL + "?WSDL", timeout=60, headers={"User-Agent": UA}, allow_redirects=False)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
+            else:
+                # The official portal serves HTTP and the HTTPS WSDL returns 525.
+                x = requests.post(URL, data=body(op, p).encode(), timeout=60, headers={"User-Agent": UA, "Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{NS}/{op}"'}, allow_redirects=False)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
+        except requests.RequestException as e:
+            if a == attempts - 1:
+                raise Failure(str(e), "network", 4, True) from e
+            time.sleep(2 ** a * 3)
+            continue
+        if x.status_code in (401, 403, 429) or challenged(x):
+            raise blocked(f"HTTP {x.status_code}{' challenge' if challenged(x) else ''}", x.headers, 3600 if x.status_code == 429 else 6 * 3600)
+        fault = re.search(r"<faultstring>(.*?)</faultstring>", x.text, re.S) if x.status_code == 500 else None
+        if fault:  # the service judged the query itself: resending it gives the same answer
+            raise Failure(f"SOAP fault: {html.unescape(fault.group(1).strip())[:300]}", "soap_fault", 4)
+        if 500 <= x.status_code < 600 and a < attempts - 1:
+            time.sleep(2 ** a * 3)
+            continue
+        break
+    if x.status_code != 200:
+        raise Failure(f"HTTP {x.status_code}: {x.text[:200]}", "http", 4, x.status_code >= 500)
+    payload = parse_response(op, x.text, warnings)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    f = f"{HOME}/raw/{k[:16]}.xml"
+    save(f, x.text)
+    db().execute("insert or replace into c values(?,?,?,?,?)", (k, op, json.dumps(p), ts, f))
+    db().commit()
+    return payload, ts
+
+
+def clean(xml):  # the service emits invalid XML character references now and then
+    def keep(m):
+        n = int(m.group(1)[1:], 16) if m.group(1)[0] in "xX" else int(m.group(1))
+        return m.group(0) if n in (9, 10, 13) or 32 <= n <= 0xD7FF or 0xE000 <= n <= 0xFFFD or 0x10000 <= n <= 0x10FFFF else ""
+    return re.sub(r"&#([xX][0-9a-fA-F]+|[0-9]+);", keep, xml)
+
+
+def drift(op, field):
+    command = {"WSDL": "nomenclator", "CautareSedinte": "sedinte"}.get(op, "dosar")
+    return Failure(f"{command}: {op}.{field} changed", "drift", 4, field=field)
+
+
+def parse_response(op, xml, warnings=None):
+    try:
+        root = ET.fromstring(clean(xml))
+    except ET.ParseError as exc:
+        raise drift(op, "XML") from exc
+    if op == "WSDL":
+        if root.tag != WSDL:
+            raise drift(op, "definitions")
+        return root
+    try:
+        result = soap_records(root, op)
+    except ValueError as exc:
+        raise drift(op, str(exc)) from exc
+    def warn(path, reason):
+        command = "sedinte" if op == "CautareSedinte" else "dosar"
+        field = ".".join(map(str, path))
+        message = f"{command}: {op}.{field} {reason}"
+        if warnings is not None:
+            warnings.append(message)
+        print(f"warning: {message}", file=sys.stderr)
+
+    missing = {}  # one warning per field, not per row: a 1000-row answer would print 1000 lines
+    for path in missing_optional(result, OPERATIONS[op]):
+        key = tuple("*" if isinstance(k, int) else k for k in path)
+        missing[key] = missing.get(key, 0) + 1
+    for key, n in missing.items():
+        warn(key, f"is optional and missing or empty in {n} row{'s' if n > 1 else ''}")
+    for path, optional in list(schema_errors(result, op)):
+        if not optional:
+            raise drift(op, ".".join(map(str, path)))
+        warn(path, "changed")
+        parent = result
+        for key in path[:-1]:
+            parent = parent[key]
+        parent.pop(path[-1])
+    return result
+
+
+def enum_values(root, kind):
+    path = f'.//{XSD}simpleType[@name="{ENUMS[kind]}"]/{XSD}restriction/{XSD}enumeration'
+    values = [node.get("value") for node in root.findall(path)]
+    if not ENUM_VALIDATOR.is_valid(values):
+        raise drift("WSDL", f"{ENUMS[kind]}.enumeration.value")
+    return values
+
+
+def dosare(records):
+    res = []
+    for d in records:
+        res.append({"numar": d.get("numar"), "numarVechi": d.get("numarVechi"), "data": d.get("data"), "institutie": d.get("institutie"), "departament": d.get("departament"), "categorie": d.get("categorieCazNume"), "stadiu": d.get("stadiuProcesualNume"),
+                    "categorieCaz": d.get("categorieCaz"), "stadiuProcesual": d.get("stadiuProcesual"),
+                    "obiect": d.get("obiect"), "dataModificare": d.get("dataModificare"), "parti": [{"nume": p.get("nume"), "calitate": p.get("calitateParte")} for p in d.get("parti") or []],
+                    "sedinte": [{k: s.get(k) for k in ("complet", "data", "ora", "solutie", "solutieSumar", "dataPronuntare", "documentSedinta", "numarDocument", "dataDocument")} for s in d.get("sedinte") or []], "caiAtac": d.get("caiAtac") or []})
+    return res
+
+
+def search(p, max_age, split, limit=None, *, warnings=None):
+    """CautareDosare, or CautareDosare2 when a modification window is given. The service caps at 1000 rows: --split halves the date window until each part is under it."""
+    op = "CautareDosare2" if p.get("mstart") or p.get("mstop") else "CautareDosare"
+    records, ts = call(op, p, max_age, warnings=warnings)
+    r = [{**d, "source_url": URL, "source_op": op, "retrieved_utc": ts} for d in dosare(records)]
+    capped = len(r) >= 1000
+    if split and capped:
+        for start, stop in (("start", "stop"), ("mstart", "mstop")):
+            if not p.get(start) or not p.get(stop):
+                continue
+            a, b = (datetime.date.fromisoformat(p[k][:10]) for k in (start, stop))
+            if a < b:
+                mid = a + (b - a) // 2
+                left, _, left_capped = search({**p, stop: f"{mid}T23:59:59"}, max_age, split, limit, warnings=warnings)
+                if limit and len(left) >= limit:  # enough rows: skip the remaining SOAP reads
+                    return left, ts, True
+                right, _, right_capped = search({**p, start: f"{mid + datetime.timedelta(days=1)}T00:00:00"}, max_age, split, limit, warnings=warnings)
+                merged = {(d["numar"], d["institutie"], d["departament"]): d for d in left + right}
+                return list(merged.values()), ts, left_capped or right_capped
+    return r, ts, capped
+
+
+def day(value, end=False):
+    if value is None:
+        return None
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError
+        date = datetime.date.fromisoformat(value)
+    except ValueError as e:
+        raise Failure(f"invalid date {value!r}, expected YYYY-MM-DD", "usage", 2) from e
+    return f"{date}T23:59:59" if end else f"{date}T00:00:00"
+
+
+INST_HELP = ("court as its WSDL enum value: the name without spaces or diacritics, place in capitals, e.g. TribunalulBUCURESTI, "
+             "JudecatoriaCLUJNAPOCA, CurteadeApelBUCURESTI (full list: `justro nomenclator institutii`)")
+
+
+def institutions(value):
+    """--inst must be a WSDL Institutie value; the enum comes from the WSDL cached for a week (before any query is sent)."""
+    if value is None:
+        return None
+    root, _ = call("WSDL", {}, 7 * 86400)
+    valid = enum_values(root, "institutii")
+    if value not in valid:
+        close = [v for v in sorted(valid) if value.casefold() in v.casefold()][:10]
+        raise Failure(f"--inst {value!r} is not a court in the WSDL" + (f"; close: {', '.join(close)}" if close else "; see `justro nomenclator`"), "usage", 2)
+    return value
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **{"allow_abbrev": False, **kwargs})  # an abbreviation must never resolve to another flag
+
+    def error(self, message):
+        raise Failure(message, "usage", 2)
+
+
+def stamp(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def doctor(live):
+    """Offline state report (no tokens exist). --live makes one robots.txt request."""
+    def info(path):
+        return {"path": path, "exists": os.path.exists(path), **({"bytes": os.path.getsize(path), "modified_utc": stamp(os.path.getmtime(path))} if os.path.exists(path) else {})}
+    robots = f"{HOME}/robots.txt"
+    if live:
+        robots_ok(URL, force=True)
+    index = None
+    if os.path.exists(f"{HOME}/cache.sqlite"):
+        with closing(sqlite3.connect(f"file:{HOME}/cache.sqlite?mode=ro", uri=True)) as index_db:
+            index = index_db.execute("select count(*), min(ts), max(ts) from c").fetchone()
+    raw = [os.path.join(f"{HOME}/raw", n) for n in os.listdir(f"{HOME}/raw")] if os.path.isdir(f"{HOME}/raw") else []
+    policy = None
+    if os.path.exists(robots):
+        rp = urllib.robotparser.RobotFileParser()
+        rp.parse(open(robots, encoding="utf-8").read().splitlines())
+        policy = {"fresh": time.time() - os.path.getmtime(robots) < 86400, "allows_service": rp.can_fetch(UA, URL), "crawl_delay": rp.crawl_delay(UA)}
+    clock = f"{HOME}/request-clock"
+    last = float(open(clock).read() or 0) if os.path.exists(clock) else None
+    return {"version": VERSION, "python": sys.version.split()[0], "requests": requests.__version__, "service": URL, "live_check": live,
+            "home": HOME, "home_env": "JUSTRO_HOME" in os.environ,
+            "config_names": ["JUSTRO_HOME"], "auth_source": "none", "secret_names": [], "credentials": "none: anonymous SOAP, no login, token or cookie",
+            "cache": {**info(f"{HOME}/cache.sqlite"), "entries": index[0] if index else 0, "oldest_utc": index[1] if index else None, "newest_utc": index[2] if index else None,
+                      "raw_files": len(raw), "raw_bytes": sum(os.path.getsize(f) for f in raw if os.path.exists(f)), "default_max_age_s": 86400},
+            "robots": {**info(robots), "policy": policy, "note": "written on the first live request; a cache hit never reads it"},
+            "request_clock": {**info(clock), "last_request_utc": stamp(last) if last else None, "seconds_since": round(time.time() - last) if last else None},
+            "cooldown": next(({**c, "active": c["until"] > time.time()} for c in [json.load(open(COOLDOWN))]), None) if os.path.exists(COOLDOWN) else None,
+            "exit_codes": EXIT_CODES}
+
+
+def selftest(live, live_soap=False, *, warnings=None):
+    checks = []
+
+    def check(command, run):
+        try:
+            reason = run()
+        except Failure as exc:
+            row = {"command": command, "status": "fail", "reason": str(exc),
+                   "error": exc.kind, "exit_code": exc.code}
+            if exc.field is not None:
+                row["field"] = exc.field
+            checks.append(row)
+            return False
+        checks.append({"command": command, "status": "ok", "reason": reason})
+        return True
+
+    def catalogue():
+        root, _ = call("WSDL", {}, 0)
+        for kind in ENUMS:
+            enum_values(root, kind)
+        return f"{len(ENUMS)} enum families checked live"
+
+    def diagnostics():
+        data = doctor(live)
+        return "robots.txt policy checked live" if data["live_check"] else "local configuration and cache checked"
+
+    if live_soap:
+        number = os.environ.get("JUSTRO_PROBE_CASE", "").strip()
+        court = os.environ.get("JUSTRO_PROBE_COURT", "").strip()
+        date = os.environ.get("JUSTRO_PROBE_DAY", "").strip()
+        if not (number and court and date):
+            raise Failure("set JUSTRO_PROBE_CASE, JUSTRO_PROBE_COURT and JUSTRO_PROBE_DAY for --live-soap",
+                          "usage", 2)
+        session_day = day(date)
+
+    def case():
+        rows, _ = call("CautareDosare", {"nr": number}, 0, warnings=warnings, attempts=1)
+        if not any(row["numar"].casefold() == number.casefold() for row in rows):
+            raise Failure("public case number did not match any returned row", "error", 4)
+        return "public case number matched on live SOAP"
+
+    def agenda():
+        rows, _ = call("CautareSedinte", {"day": session_day, "inst": institutions(court)}, 0,
+                       warnings=warnings, attempts=1)
+        if not any(row["data"][:10] == date for row in rows):
+            raise Failure("past agenda did not return any sessions for the requested date", "error", 4)
+        return "past agenda matched on live SOAP"
+
+    ready = check("doctor", diagnostics)
+    if live:
+        if ready:
+            ready = check("nomenclator", catalogue)
+        else:
+            checks.append({"command": "nomenclator", "status": "fail", "reason": "live diagnostics failed"})
+        for command, probe in (("dosar", case), ("sedinte", agenda)):
+            if not live_soap or not ready:
+                reason = "use --live-soap to enable read-only SOAP POST" if not live_soap else "an earlier live check failed"
+                checks.append({"command": command, "status": "n.a.", "reason": reason})
+            elif not check(command, probe) and checks[-1]["error"] == "blocked":
+                ready = False
+    else:
+        root = ET.fromstring(
+            f'<definitions xmlns="{WSDL.split("}")[0][1:]}"><types xmlns="{XSD[1:-1]}">'
+            '<simpleType name="Institutie"><restriction><enumeration value="SampleCourt"/>'
+            '</restriction></simpleType></types></definitions>'
+        )
+        check("nomenclator", lambda: f"{len(enum_values(root, 'institutii'))} synthetic court code checked")
+        samples = {
+            "CautareDosare": ("Dosar", "<numar>900001/999/2099</numar><data>2025-03-01T00:00:00</data>"
+                             "<institutie>SampleCourt</institutie><dataModificare>2025-03-01T00:00:00</dataModificare>"
+                             "<categorieCaz>Civil</categorieCaz><stadiuProcesual>Fond</stadiuProcesual>"),
+            "CautareSedinte": ("Sedinta", "<data>2025-03-01T00:00:00</data><complet>C1</complet>"),
+        }
+        for op, (tag, fields) in samples.items():
+            xml = (f'<Envelope xmlns="{SOAP[1:-1]}"><Body><{op}Response xmlns="{NS}">'
+                   f'<{op}Result><{tag}>{fields}</{tag}></{op}Result></{op}Response></Body></Envelope>')
+            command = "dosar" if tag == "Dosar" else "sedinte"
+            check(command, lambda: f"{len(parse_response(op, xml, warnings))} synthetic {tag} row checked")
+    return {"live": live, "checks": checks}
+
+
+EXIT_CODES = {"0": "ok (outcome ok, empty, not_found or truncated)", "1": "local failure", "2": "usage (also an --inst that is not in the WSDL)", "3": "not used: the service has no credentials, so a 401/403 is exit 5",
+              "4": "upstream: network or 5xx after retries (retryable true), SOAP fault (not retried, retryable false), response drift",
+              "5": "blocked: 401/403, 429 (Retry-After honoured) or challenge write cooldown.json, which stops every later run until it ends; a robots.txt refusal writes none and is re-read when the 24 h robots cache expires"}
+
+
+def run():
+    common = Parser(add_help=False, argument_default=argparse.SUPPRESS)  # also valid after the subcommand; SUPPRESS keeps a value given before it
+    common.add_argument("--json", action="store_true", help="JSON envelope on stdout (default: text)")
+    common.add_argument("--fresh", action="store_true", help="ignore the cache (same as --max-age 0)")
+    common.add_argument("--max-age", type=int, help="cache freshness in seconds (default 86400)")
+    ap = Parser(parents=[common], description="Read-only client for portalquery.just.ro (dosare and court sessions). Data is sparse before about 2018 (see README). --json, --fresh and --max-age work before or after the command.",
+                epilog="Exit codes: 0 ok, 1 local failure, 2 usage, 3 not used, 4 upstream (network/5xx retryable, SOAP fault), 5 blocked (403/429/challenge with cool-down; robots.txt refusal without). Cache: $JUSTRO_HOME or ${XDG_DATA_HOME:-~/.local/share}/justro-cli.")
+    sub = ap.add_subparsers(dest="cmd", required=True, parser_class=Parser)
+    d = sub.add_parser("dosar", parents=[common], help="search by number, party name, object and/or date windows; >=1000 hits are truncated by the service, use --split")
+    d.add_argument("--nr", help="court case reference (N/COURT/YYYY)")
+    d.add_argument("--parte", help="optional party-name substring filter")
+    d.add_argument("--obiect", help="case object (subject) text")
+    d.add_argument("--inst", help=f"{INST_HELP}; omit for a national search")
+    d.add_argument("--from", dest="start", help="YYYY-MM-DD (dosar registration date)")
+    d.add_argument("--to", dest="stop", help="YYYY-MM-DD, inclusive")
+    d.add_argument("--modified-from", dest="mstart", help="YYYY-MM-DD last-modified window (CautareDosare2)")
+    d.add_argument("--modified-to", dest="mstop", help="YYYY-MM-DD, inclusive")
+    d.add_argument("--split", action="store_true", help="split bounded registration or modification date windows when capped")
+    d.add_argument("--limit", type=int, help="keep at most N (>= 1) dosare; with --split, stop splitting once N are in (outcome truncated); omit for complete results")
+    s = sub.add_parser("sedinte", parents=[common], help="court sessions of one day: department, panel, hour and the dosare listed (no parties)")
+    s.add_argument("day", help="YYYY-MM-DD")
+    s.add_argument("--inst", required=True, help=INST_HELP)
+    s.add_argument("--limit", type=int, help="keep at most N (>= 1) sessions (outcome truncated)")
+    n = sub.add_parser("nomenclator", parents=[common], help="valid values of the service's enums, read from the WSDL")
+    n.add_argument("kind", nargs="?", choices=ENUMS, default="institutii")
+    o = sub.add_parser("doctor", parents=[common], help="offline state report: cache, robots.txt, request clock (no network unless --live)")
+    o.add_argument("--live", action="store_true", help="make one robots.txt request")
+    t = sub.add_parser("selftest", parents=[common], help="check all readers with synthetic samples or live GETs")
+    t.add_argument("--live", action="store_true", help="check diagnostics and enum catalogue with public GETs")
+    t.add_argument("--live-soap", action="store_true", help="with --live, check caller-configured case and agenda reads via SOAP POST")
+    a = ap.parse_args(namespace=argparse.Namespace(json=False, fresh=False, max_age=86400))  # not set_defaults: it would rewrite the shared parent actions
+    j, age = a.json, 0 if a.fresh else a.max_age
+    if age < 0:
+        raise Failure("--max-age must be >= 0", "usage", 2)
+    limit = getattr(a, "limit", None)
+    if limit is not None and limit < 1:
+        raise Failure("--limit must be >= 1", "usage", 2)
+    warnings = []
+    if a.cmd == "selftest":
+        if a.live_soap and not a.live:
+            raise Failure("--live-soap requires --live", "usage", 2)
+        data = selftest(a.live, a.live_soap, warnings=warnings)
+        failed = next((check for check in data["checks"] if check["status"] == "fail"), None)
+        if failed:
+            out(False, data, {"code": failed["error"], "message": failed["reason"]},
+                code=failed["exit_code"], json_out=j, warnings=warnings)
+        out(True, data, json_out=j, warnings=warnings)
+    if a.cmd == "doctor":
+        out(True, doctor(a.live), json_out=j)
+    if a.cmd == "nomenclator":
+        kind = a.kind
+        root, ts = call("WSDL", {}, age)
+        out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL + "?WSDL", "kind": kind, "values": enum_values(root, kind)}, json_out=j)
+    if a.cmd == "dosar":
+        if not (a.nr or a.parte or a.obiect or a.start or a.stop or a.mstart or a.mstop):
+            raise Failure("give --nr, --parte, --obiect or a date window", "usage", 2)
+        for start, stop in ((a.start, a.stop), (a.mstart, a.mstop)):
+            if start and stop and day(start) > day(stop):
+                raise Failure("the window starts after it ends", "usage", 2)
+        p = {"nr": a.nr, "obiect": a.obiect, "parte": a.parte, "start": day(a.start), "stop": day(a.stop, True), "mstart": day(a.mstart), "mstop": day(a.mstop, True)}
+        r, ts, capped = search({**p, "inst": institutions(a.inst)}, age, a.split, limit, warnings=warnings)
+        if limit and len(r) > limit:
+            r, capped = r[:limit], True
+        # not_found = a lookup by number matched nothing; empty = a search matched nothing. Neither proves the dosar does not exist (README: sparse before 2018).
+        outcome = "truncated" if capped else "ok" if r else "not_found" if a.nr else "empty"
+        data = {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "dosare": r}
+        if not r:
+            data["note"] = "no match in the portal; the portal is sparse before about 2018, so this does not prove there is no dosar"
+        out(True, data, json_out=j, outcome=outcome, warnings=warnings)
+    session_day = day(a.day)
+    records, ts = call("CautareSedinte", {"day": session_day, "inst": institutions(a.inst)}, age, warnings=warnings)
+    r = [{**x, "source_url": URL, "source_op": "CautareSedinte", "retrieved_utc": ts} for x in records]
+    # shortcut: the 1000-row cap is only documented for dosare; no day/court seen reaches it (max 161 sessions, 1130 listed dosare), and a day plus a court cannot be split further
+    capped = len(r) >= 1000 or bool(limit and len(r) > limit)
+    r = r[:limit] if limit else r
+    out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "sedinte": r}, json_out=j, outcome="truncated" if capped else "ok" if r else "empty", warnings=warnings)
+
+
+def main():
+    try:
+        run()
+    except Failure as e:
+        out(False, error={"message": str(e), "code": e.kind, "retryable": e.retryable, "next_step": e.next_step}, code=e.code, json_out="--json" in sys.argv)
+    except Exception as e:  # anything unexpected still gets the envelope
+        out(False, error={"message": f"{type(e).__name__}: {e}", "code": "error"}, code=1, json_out="--json" in sys.argv)
+
+    finally:
+        if _db:
+            _db.pop().close()
+
+
+if __name__ == "__main__":
+    main()

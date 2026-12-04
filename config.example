@@ -1,0 +1,7 @@
+# Source a copy of this file from your shell.
+# export JUSTRO_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/justro-cli"
+
+# Optional inputs for selftest --live --live-soap. Supply your own values.
+# export JUSTRO_PROBE_CASE=
+# export JUSTRO_PROBE_COURT=
+# export JUSTRO_PROBE_DAY=

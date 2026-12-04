@@ -1,0 +1,445 @@
+"""Offline tests: HTTP is faked, sockets are blocked by pytest-socket (--disable-socket)."""
+import importlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+import requests  # noqa: F401  urllib3 probes IPv6 with a socket at import; do it before sockets are blocked
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FIX = ROOT / "tests" / "fixtures"
+
+
+class Resp:
+    def __init__(self, status=200, text="", headers=None):
+        self.status_code, self.text, self.headers = status, text, headers or {}
+        self.content = text.encode()
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("JUSTRO_HOME", str(tmp_path))
+    monkeypatch.setenv("JUSTRO_PROBE_CASE", "900001/999/2099")
+    monkeypatch.setenv("JUSTRO_PROBE_DAY", "2025-03-01")
+    monkeypatch.setenv("JUSTRO_PROBE_COURT", "TribunalulBUCURESTI")
+    sys.path.insert(0, str(ROOT))
+    mod = importlib.reload(importlib.import_module("justro"))
+    sys.path.remove(str(ROOT))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    (tmp_path / "robots.txt").write_text("")  # fresh, allow-all robots: no robots request
+    calls = []
+    replies = {"post": [], "get": []}
+
+    def fake(kind):
+        def f(url, **kw):
+            calls.append((kind, url))
+            return replies[kind].pop(0)
+        return f
+    monkeypatch.setattr(mod.requests, "post", fake("post"))
+    monkeypatch.setattr(mod.requests, "get", fake("get"))
+
+    def run(*argv, post=(), get=()):
+        replies["post"][:], replies["get"][:] = list(post), list(get)
+        monkeypatch.setattr(sys, "argv", ["justro", *argv])
+        with pytest.raises(SystemExit) as e:
+            mod.main()
+        assert not mod._db
+        return e.value.code
+
+    run.calls, run.mod, run.home = calls, mod, tmp_path
+    return run
+
+
+def envelope(capsys):
+    env = json.loads(capsys.readouterr().out)
+    assert set(env) >= {"schema_version", "ok", "outcome", "exit_code", "data", "error"}
+    if env["error"]:
+        assert set(env["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}
+        assert env["error"]["write_happened"] is False
+    return env
+
+
+def test_success_parses_fixture(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    env = envelope(capsys)
+    assert (env["ok"], env["outcome"], env["exit_code"]) == (True, "ok", 0)
+    d = env["data"]["dosare"][0]
+    assert d["numar"] == "900001/999/2099" and d["institutie"] == "TribunalulBUCURESTI"
+    assert [p["nume"] for p in d["parti"]] == ["EXAMPLE ENERGY S.A.", "SAMPLE TRADING S.R.L."]
+    assert d["sedinte"][0]["solutieSumar"] == "Admite cererea."  # invalid char reference stripped
+    assert d["source_url"] and d["retrieved_utc"]
+
+
+def test_cache_hit_sends_nothing(cli, capsys):
+    cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "dosar.xml").read_text())])
+    capsys.readouterr()
+    cli.calls.clear()
+    assert cli("dosar", "--nr", "900001/999/2099", "--json") == 0 and cli.calls == []
+
+
+def test_not_found_is_exit_0(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(text=(FIX / "empty.xml").read_text())]) == 0
+    assert envelope(capsys)["outcome"] == "not_found"
+
+
+def test_usage_error(cli, capsys):
+    assert cli("--json", "dosar") == 2
+    assert envelope(capsys)["error"]["code"] == "usage" and cli.calls == []
+
+
+def test_inst_checked_against_wsdl(cli, capsys):
+    assert cli("--json", "dosar", "--parte", "Example Energy", "--inst", "Nowhere", get=[Resp(text=(FIX / "wsdl.xml").read_text())]) == 2
+    assert envelope(capsys)["outcome"] == "usage"
+    assert [c[0] for c in cli.calls] == ["get"]  # only the WSDL, no query sent
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_auth_and_rate_limit_block_with_cooldown(cli, capsys, monkeypatch, status):
+    # no credentials exist, so 401/403 map to blocked (exit 5), like 429
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(status, headers={"Retry-After": "120"})]) == 5
+    env = envelope(capsys)
+    assert env["outcome"] == "blocked" and env["error"]["retryable"] is False
+    assert json.loads((cli.home / "cooldown.json").read_text())["until"] > 0
+    cli.calls.clear()
+    assert cli("--json", "dosar", "--nr", "900001/999/2099") == 5 and cli.calls == []  # durable cool-down, nothing sent
+    assert "justro doctor --json" in envelope(capsys)["error"]["next_step"]
+    assert cli("doctor", "--json") == 0 and cli.calls == []
+    cool = envelope(capsys)["data"]["cooldown"]
+    assert cool["active"]
+    monkeypatch.setattr(cli.mod.time, "time", lambda: cool["until"] + 1)
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "empty.xml").read_text())]) == 0
+    assert envelope(capsys)["outcome"] == "not_found" and len(cli.calls) == 1
+
+
+CHALLENGE = '<!doctype html><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/x"></script>'
+
+
+def test_robots_challenge_blocks_and_is_never_cached(cli, capsys):
+    (cli.home / "robots.txt").unlink()
+    assert cli("--json", "doctor", "--live", get=[Resp(200, CHALLENGE, {"cf-mitigated": "challenge"})]) == 5
+    assert envelope(capsys)["outcome"] == "blocked"
+    assert not (cli.home / "robots.txt").exists() and (cli.home / "cooldown.json").exists()
+
+
+@pytest.mark.parametrize("status,text,headers", [(200, "<html>captcha</html>", {"cf-mitigated": "challenge"}),
+                                                  (503, CHALLENGE, {}), (200, "<html>geo.captcha-delivery.com</html>", {})])
+def test_data_challenge_blocks_without_retry(cli, capsys, status, text, headers):
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(status, text, headers)]) == 5
+    assert envelope(capsys)["outcome"] == "blocked" and len(cli.calls) == 1
+    assert (cli.home / "cooldown.json").exists()
+
+
+def test_upstream_5xx_retries_then_exit_4(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(503)] * 4) == 4
+    env = envelope(capsys)
+    assert env["error"]["retryable"] is True and len(cli.calls) == 4
+
+
+def test_soap_fault_not_retried(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(500, (FIX / "fault.xml").read_text())]) == 4
+    assert envelope(capsys)["outcome"] == "soap_fault" and len(cli.calls) == 1
+
+
+@pytest.mark.parametrize("flag", ["--con", "--sen", "--lim", "--mod", "--fre", "--js"])
+def test_abbreviated_flags_rejected(cli, capsys, flag):
+    assert cli("dosar", flag, "1", "--json") == 2
+    capsys.readouterr()
+
+
+def test_doctor_offline(cli, capsys):
+    assert cli("--json", "doctor") == 0 and cli.calls == []
+    data = envelope(capsys)["data"]
+    assert data["home"] == str(cli.home) and set(data["exit_codes"]) == {"0", "1", "2", "3", "4", "5"}
+    assert data["config_names"] == ["JUSTRO_HOME"]
+    assert data["auth_source"] == "none" and data["secret_names"] == []
+
+
+def test_no_write_verbs(cli, capsys):
+    help_text = subprocess.run([sys.executable, str(ROOT / "justro.py"), "--help"], capture_output=True, text=True).stdout
+    commands = set(re.search(r"\{([^}]+)\}", help_text).group(1).split(","))
+    assert commands == {"dosar", "sedinte", "nomenclator", "doctor", "selftest"}
+
+
+def test_every_command_has_help():
+    for cmd in ("dosar", "sedinte", "nomenclator", "doctor", "selftest"):
+        r = subprocess.run([sys.executable, str(ROOT / "justro.py"), cmd, "--help"], capture_output=True, text=True)
+        assert r.returncode == 0 and "usage:" in r.stdout
+
+
+def test_sedinte_and_optional_fields(cli, capsys):
+    wsdl = (FIX / "wsdl.xml").read_text()
+    xml = (FIX / "sedinte.xml").read_text()
+    argv = ["sedinte", "2025-03-01", "--inst", "TribunalulBUCURESTI"]
+    assert cli("--json", *argv, post=[Resp(text=xml)], get=[Resp(text=wsdl)]) == 0
+    data = envelope(capsys)["data"]
+    assert data["count"] == 1 and data["sedinte"][0]["dosare"][0]["numar"] == "900001/999/2099"
+    assert cli(*argv) == 0
+    assert "900001/999/2099" in capsys.readouterr().out
+
+
+def test_modified_search_maps_to_second_operation(cli, capsys):
+    xml = (FIX / "dosar.xml").read_text().replace("CautareDosare", "CautareDosare2")
+    assert cli("--json", "dosar", "--modified-from", "2025-03-01", post=[Resp(text=xml)]) == 0
+    assert envelope(capsys)["data"]["dosare"][0]["source_op"] == "CautareDosare2"
+
+
+@pytest.mark.parametrize("mutate, expected", [
+    (lambda xml: xml.replace("<numar>", "<number>").replace("</numar>", "</number>"), "numar"),
+    (lambda xml: xml.replace("CautareDosareResult", "Results"), "CautareDosareResult"),
+    (lambda xml: xml.replace("<Dosar>", "<Row>").replace("</Dosar>", "</Row>"), "Dosar"),
+    (lambda xml: "<html>Error</html>", "CautareDosareResponse"),
+    (lambda xml: "<", "XML"),
+])
+def test_response_drift_names_field_and_command(cli, capsys, mutate, expected):
+    xml = mutate((FIX / "dosar.xml").read_text())
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 4
+    err = envelope(capsys)["error"]
+    assert err["code"] == "drift" and "dosar" in err["message"] and expected in err["message"]
+    assert "named field" in err["next_step"] and err["retryable"] is False
+    assert not list((cli.home / "raw").iterdir()) and len(cli.calls) == 1
+
+
+def test_cached_response_also_validated(cli, capsys):
+    xml = (FIX / "dosar.xml").read_text()
+    flags = ["--json", "dosar", "--nr", "900001/999/2099"]
+    assert cli(*flags, post=[Resp(text=xml)]) == 0
+    capsys.readouterr()
+    entry, = (cli.home / "raw").glob("*.xml")
+    entry.write_text(xml.replace("dataModificare>", "oldField>"))
+    cli.calls.clear()
+    assert cli(*flags) == 4 and cli.calls == []
+    assert "dataModificare" in envelope(capsys)["error"]["message"]
+
+
+def test_malformed_optional_field_is_warning(cli, capsys):
+    xml = (FIX / "dosar.xml").read_text().replace("pretentii", "<invalid/>")
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 0
+    output = capsys.readouterr()
+    env = json.loads(output.out)
+    assert env["data"]["dosare"][0]["obiect"] is None
+    assert "dosar: CautareDosare.0.obiect changed" in env["warnings"]
+    assert "warning: dosar: CautareDosare.0.obiect changed" in output.err
+
+
+def test_wsdl_enum_drift(cli, capsys):
+    wsdl = (FIX / "wsdl.xml").read_text().replace("value=", "renamed=")
+    assert cli("--json", "nomenclator", get=[Resp(text=wsdl)]) == 4
+    err = envelope(capsys)["error"]
+    assert err["code"] == "drift" and "nomenclator: WSDL.Institutie.enumeration.value" in err["message"]
+
+
+def test_network_next_step_is_connectivity_check(cli, capsys, monkeypatch):
+    attempts = []
+
+    def offline(*args, **kwargs):
+        attempts.append(args)
+        raise requests.ConnectionError("synthetic reset")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.mod.requests, "post", offline)
+        assert cli("--json", "dosar", "--nr", "900001/999/2099") == 4
+        error = envelope(capsys)["error"]
+        assert error["code"] == "network" and error["retryable"] and len(attempts) == 4
+        assert "justro doctor --live" in error["next_step"] and "test the connection" in error["next_step"]
+    assert cli("doctor", "--live", "--json", get=[Resp()]) == 0
+    assert envelope(capsys)["data"]["live_check"]
+
+
+def test_robots_next_step_names_cached_policy(cli, capsys):
+    (cli.home / "robots.txt").write_text("User-agent: *\nDisallow: /query.asmx\n")
+    assert cli("--json", "nomenclator") == 5 and cli.calls == []
+    error = envelope(capsys)["error"]
+    assert "24-hour robots.txt cache" in error["next_step"]
+    assert cli("doctor", "--json") == 0
+    data = envelope(capsys)["data"]
+    assert not data["robots"]["policy"]["allows_service"] and data["cooldown"] is None
+
+
+def test_offline_selftest_all_readers(cli, capsys):
+    assert cli("selftest", "--json") == 0 and cli.calls == []
+    checks = envelope(capsys)["data"]["checks"]
+    assert {check["command"]: check["status"] for check in checks} == {
+        "doctor": "ok", "nomenclator": "ok", "dosar": "ok", "sedinte": "ok",
+    }
+
+
+def test_live_selftest_only_gets_and_preserves_block_exit(cli, capsys):
+    assert cli("--json", "selftest", "--live", get=[Resp(429)]) == 5
+    checks = envelope(capsys)["data"]["checks"]
+    assert [check["status"] for check in checks] == ["fail", "fail", "n.a.", "n.a."]
+    assert cli.calls == [("get", cli.mod.URL.rsplit("/", 1)[0] + "/robots.txt")]
+
+
+def test_live_selftest_default_posts_nothing(cli, capsys):
+    assert cli("--json", "selftest", "--live", get=[Resp(), Resp(text=(FIX / "wsdl.xml").read_text())]) == 0
+    checks = envelope(capsys)["data"]["checks"]
+    assert [row["status"] for row in checks] == ["ok", "ok", "n.a.", "n.a."]
+    assert [kind for kind, _ in cli.calls] == ["get", "get"]
+
+
+@pytest.mark.parametrize("flags", [("--live-soap",), ("--live", "--live-so")])
+def test_soap_opt_in_requires_live_and_full_flag(cli, capsys, flags):
+    assert cli("--json", "selftest", *flags) == 2
+    assert envelope(capsys)["outcome"] == "usage" and cli.calls == []
+
+
+@pytest.mark.parametrize("name", ["JUSTRO_PROBE_CASE", "JUSTRO_PROBE_COURT", "JUSTRO_PROBE_DAY"])
+def test_live_soap_requires_explicit_probe_data(cli, capsys, monkeypatch, name):
+    monkeypatch.delenv(name)
+    assert cli("--json", "selftest", "--live", "--live-soap") == 2
+    assert name in envelope(capsys)["error"]["message"]
+    assert cli.calls == []
+
+
+def test_live_soap_rejects_malformed_day_before_http(cli, capsys, monkeypatch):
+    monkeypatch.setenv("JUSTRO_PROBE_DAY", "yesterday")
+    assert cli("--json", "selftest", "--live", "--live-soap") == 2
+    assert "expected YYYY-MM-DD" in envelope(capsys)["error"]["message"]
+    assert cli.calls == []
+
+
+def test_live_soap_checks_fresh_soap_with_pacing(cli, capsys, monkeypatch):
+    now = [cli.mod.time.time()]
+    monkeypatch.setattr(cli.mod.time, "time", lambda: now[0])
+    monkeypatch.setattr(cli.mod.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    starts, sent = [], []
+    for method in ("get", "post"):
+        original = getattr(cli.mod.requests, method)
+
+        def record(url, *, original=original, **kw):
+            starts.append(now[0])
+            if "data" in kw:
+                sent.append((kw["headers"]["SOAPAction"], kw["data"].decode()))
+            return original(url, **kw)
+
+        monkeypatch.setattr(cli.mod.requests, method, record)
+    case = (FIX / "dosar.xml").read_text()
+    agenda = (FIX / "sedinte.xml").read_text()
+    wsdl = (FIX / "wsdl.xml").read_text()
+    for _ in range(2):  # the second run must bypass the populated cache too
+        assert cli("--json", "selftest", "--live", "--live-soap",
+                   get=[Resp(), Resp(text=wsdl)], post=[Resp(text=case), Resp(text=agenda)]) == 0
+        assert [row["status"] for row in envelope(capsys)["data"]["checks"]] == ["ok"] * 4
+    assert [kind for kind, _ in cli.calls] == ["get", "get", "post", "post"] * 2
+    assert all(b - a >= 10 for a, b in zip(starts, starts[1:]))
+    assert [action for action, _ in sent] == ['"portalquery.just.ro/CautareDosare"', '"portalquery.just.ro/CautareSedinte"'] * 2
+    assert "<numarDosar>900001/999/2099</numarDosar>" in sent[0][1]
+    assert "<dataSedinta>2025-03-01T00:00:00</dataSedinta><institutie>TribunalulBUCURESTI</institutie>" in sent[1][1]
+
+
+def test_live_soap_stops_on_block_and_honors_cooldown(cli, capsys):
+    args = ("--json", "selftest", "--live", "--live-soap")
+    wsdl = (FIX / "wsdl.xml").read_text()
+    assert cli(*args, get=[Resp(), Resp(text=wsdl)], post=[Resp(403)]) == 5
+    checks = envelope(capsys)["data"]["checks"]
+    assert [(row["command"], row["status"]) for row in checks][-2:] == [("dosar", "fail"), ("sedinte", "n.a.")]
+    assert [kind for kind, _ in cli.calls] == ["get", "get", "post"]
+    cli.calls.clear()
+    assert cli(*args) == 5 and cli.calls == []
+    assert "cooling down until" in envelope(capsys)["error"]["message"]
+
+
+def test_live_soap_empty_results_fail_known_answer_checks(cli, capsys):
+    wsdl = (FIX / "wsdl.xml").read_text()
+    case = (FIX / "empty.xml").read_text()
+    agenda = case.replace("CautareDosare", "CautareSedinte")
+    assert cli("--json", "selftest", "--live", "--live-soap",
+               get=[Resp(), Resp(text=wsdl)], post=[Resp(text=case), Resp(text=agenda)]) == 4
+    checks = envelope(capsys)["data"]["checks"]
+    assert [row["status"] for row in checks] == ["ok", "ok", "fail", "fail"]
+    assert "did not match" in checks[2]["reason"] and "did not return" in checks[3]["reason"]
+
+
+def test_selftest_drift_row_names_reader_and_field(cli, capsys):
+    wsdl = (FIX / "wsdl.xml").read_text()
+    case = (FIX / "dosar.xml").read_text().replace("numar>", "renamed>")
+    agenda = (FIX / "sedinte.xml").read_text()
+    assert cli("--json", "selftest", "--live", "--live-soap",
+               get=[Resp(), Resp(text=wsdl)], post=[Resp(text=case), Resp(text=agenda)]) == 4
+    row = envelope(capsys)["data"]["checks"][2]
+    assert row["command"] == "dosar" and row["field"] == "0.numar" and row["error"] == "drift"
+    assert "numar" in row["reason"]
+
+
+@pytest.mark.parametrize("replacement", [
+    "", '<dataPronuntare xsi:nil="true"/>', "<dataPronuntare/>",
+    "<dataPronuntare><unexpected/></dataPronuntare>",
+])
+def test_optional_variants_warn_and_keep_case(cli, capsys, replacement):
+    xml = (FIX / "dosar.xml").read_text()
+    xml = re.sub(r"<dataPronuntare>[^<]+</dataPronuntare>", replacement, xml)
+    xml = xml.replace("</Dosar>", "<futureField>new value</futureField></Dosar>")
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 0
+    env = envelope(capsys)
+    assert env["data"]["count"] == 1
+    assert any(re.search(r"(0|\*)\.sedinte\.(0|\*)\.dataPronuntare", warning) for warning in env["warnings"])
+
+
+def test_missing_optional_field_warns_once_per_field(cli, capsys):
+    xml = (FIX / "dosar.xml").read_text()
+    xml = re.sub(r"<dataPronuntare>[^<]+</dataPronuntare>", "", xml)
+    xml = xml.replace("<Dosar>", "<Dosar>", 1)
+    dosar = re.search(r"<Dosar>.*?</Dosar>", xml, re.S).group(0)
+    xml = xml.replace(dosar, dosar * 3, 1)
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 0
+    env = envelope(capsys)
+    hits = [w for w in env["warnings"] if "dataPronuntare" in w]
+    assert len(hits) == 1 and "*.sedinte.*.dataPronuntare" in hits[0] and "rows" in hits[0]
+
+
+def test_wrong_type_optional_array_warns(cli, capsys):
+    xml = (FIX / "sedinte.xml").read_text()
+    xml = re.sub(r"<dosare>.*?</dosare>", "<dosare><BadShape/></dosare>", xml, flags=re.S)
+    assert cli("--json", "sedinte", "2025-03-01", "--inst", "TribunalulBUCURESTI",
+               get=[Resp(text=(FIX / "wsdl.xml").read_text())], post=[Resp(text=xml)]) == 0
+    env = envelope(capsys)
+    assert env["data"]["count"] == 1
+    assert any("CautareSedinte.0.dosare" in warning for warning in env["warnings"])
+
+
+@pytest.mark.parametrize("sample", range(1, 21))
+@pytest.mark.parametrize("mutation", ["remove", "wrong-type", "nil"])
+def test_required_field_mutations(cli, sample, mutation):
+    """Vary the case number and date to cover 20 scrubbed samples per field."""
+    from justro_shape import NIL, NS, TYPES
+
+    ns = f"{{{NS}}}"
+    for op, filename in (("CautareDosare", "dosar.xml"), ("CautareDosare2", "dosar.xml"), ("CautareSedinte", "sedinte.xml")):
+        xml = cli.mod.clean((FIX / filename).read_text())
+        xml = xml.replace("CautareDosare", op) if op == "CautareDosare2" else xml
+        xml = xml.replace("900001/999/2099", f"{sample}/3/2025").replace("2025-03-01", f"2025-03-{sample:02d}")
+        cli.mod.parse_response(op, xml)
+        for name, schema in TYPES.items():
+            for field in schema["required"]:
+                root = ET.fromstring(xml)
+                row = root.find(f".//{ns}{name}")
+                if row is None:
+                    continue
+                node = row.find(f"{ns}{field}")
+                if mutation == "remove":
+                    row.remove(node)
+                elif mutation == "nil":
+                    node.set(NIL, "true")
+                else:
+                    ET.SubElement(node, f"{ns}Unexpected")
+                with pytest.raises(cli.mod.Failure) as exc:
+                    cli.mod.parse_response(op, ET.tostring(root, encoding="unicode"))
+                assert (exc.value.kind, exc.value.code) == ("drift", 4)
+                assert exc.value.field.split(".")[-1] == field
+
+
+def test_case_response_may_omit_empty_result(cli, capsys):
+    xml = (FIX / "empty.xml").read_text().replace("<CautareDosareResult />", "")
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 0
+    assert envelope(capsys)["outcome"] == "not_found"
+
+
+def test_state_dir_follows_xdg_data_home(tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != "JUSTRO_HOME"} | {"XDG_DATA_HOME": str(tmp_path)}
+    out = subprocess.run([sys.executable, str(ROOT / "justro.py"), "--json", "doctor"], capture_output=True, text=True, env=env).stdout
+    assert json.loads(out)["data"]["home"] == str(tmp_path / "justro-cli")

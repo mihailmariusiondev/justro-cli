@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<wsdl:definitions xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/" targetNamespace="portalquery.just.ro">
+  <wsdl:types>
+    <s:schema>
+      <s:simpleType name="Institutie"><s:restriction base="s:string">
+        <s:enumeration value="TribunalulBUCURESTI" />
+        <s:enumeration value="CurteadeApelBUCURESTI" />
+      </s:restriction></s:simpleType>
+      <s:simpleType name="CategorieCaz"><s:restriction base="s:string">
+        <s:enumeration value="Civil" />
+      </s:restriction></s:simpleType>
+      <s:simpleType name="StadiuProcesual"><s:restriction base="s:string">
+        <s:enumeration value="Fond" />
+      </s:restriction></s:simpleType>
+      <s:simpleType name="DocumentSedinta"><s:restriction base="s:string">
+        <s:enumeration value="hotarare" />
+      </s:restriction></s:simpleType>
+    </s:schema>
+  </wsdl:types>
+</wsdl:definitions>

@@ -1,0 +1,21 @@
+# Changelog
+
+## Unreleased
+
+- Use synthetic identifiers in examples and tests. Generate the README command reference from CLI help.
+- The state directory follows `$XDG_DATA_HOME` (same default as before).
+- Close SQLite connections when diagnostics and CLI commands finish.
+
+- Add offline and GET-only live selftests. Use `selftest --live --live-soap` for caller-configured case and agenda SOAP reads.
+- Validate case, agenda and catalogue responses on use, including cache hits. Report required-field drift as exit 4, with the reader and field in selftest rows. Emit warnings for missing, null, empty or malformed optional fields on stderr and in JSON.
+- Space request starts at least ten seconds apart and distinguish robots.txt refusals from rate-limit cooldowns.
+- Breaking change: removed the duplicate `institutii` command. Use `nomenclator institutii`.
+
+## 2.1.0 (2026-11-29)
+
+- `--inst` help states the court enum format with examples; `--obiect`, `--to` and `--modified-to` have help text.
+- Release files: MIT `LICENSE`, `SECURITY.md`, this changelog, and licence in `pyproject.toml`.
+
+## 2
+
+- Read-only client with the JSON envelope (schema 2), documented exit codes, offline `doctor`, cool-down on 403/429/challenges and an offline test suite. Earlier history is in git.
