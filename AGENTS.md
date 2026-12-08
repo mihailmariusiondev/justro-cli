@@ -1,7 +1,20 @@
-# JustRO CLI
+# justro-cli
+Read-only client for the Romanian court portal's public SOAP service: case records, hearing calendars, official catalogue.
+Skill: `skill/SKILL.md`
 
-- Read-only client for Romania's public court case records, calendars and official catalogue.
-- `justro.py` contains the CLI, transport and cache. `justro_shape.py` defines the response schema. `tests/fixtures/` contains invented responses. `scripts/` holds release and verification tooling.
-- Build with `uv build`. Set up with `uv sync --locked` and run the offline suite with `uv run --locked pytest`.
-- Regenerate the README help with `uv run --locked python scripts/command-inventory.py` when CLI help changes.
-- Never commit personal data. Keep user-specific settings in environment variables or a shell file under `$XDG_CONFIG_HOME/justro-cli/` (defaults to `~/.config/justro-cli/`).
+## Commands
+| Task | Command |
+|------|---------|
+| Test | `uv sync --locked --python 3.12 && uv run --locked pytest` |
+| Test one | `uv run --locked pytest tests/test_justro.py -k <name>` |
+| README command table | `uv run --locked python scripts/command-inventory.py` (`--check` is what CI runs) |
+| Build | `uv build` |
+
+## Runtime
+- `uv`, Python >=3.10; dependencies `requests`, `jsonschema`. `justro` is a symlink to `justro.py`.
+
+## Gotchas
+- Tests run with sockets disabled (`--disable-socket`) on invented fixtures in `tests/fixtures/`.
+- No config file and no credentials. `JUSTRO_HOME` (default `${XDG_DATA_HOME:-~/.local/share}/justro-cli`) is the cache and state directory. `config.example` is a template to source in the shell, not read by the code.
+- `selftest --live --live-soap` reads `JUSTRO_PROBE_CASE`, `JUSTRO_PROBE_COURT`, `JUSTRO_PROBE_DAY` from the environment; real case data stays out of the repo.
+- `--live` commands hit the real portal: manual only. Exit 5 means blocked, stop and honor the cooldown.
