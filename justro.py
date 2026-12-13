@@ -123,13 +123,15 @@ def blocked(message, headers=None, default=6 * 3600):
     return Failure(f"{message}; cool-down until {stamp(until)}", "blocked", 5)
 
 
-CHALLENGE_MARKERS = (b"/cdn-cgi/challenge-platform/", b"<title>Just a moment", b"captcha-delivery.com", b"g-recaptcha", b"h-captcha")
+CHALLENGE_MARKERS = (b"_cf_chl_opt", b"<title>Just a moment", b"captcha-delivery.com")  # only on a challenge page
+WIDGET_MARKERS = (b"/cdn-cgi/challenge-platform/", b"g-recaptcha", b"h-captcha")  # also on normal pages (Cloudflare's JS script, contact forms): count only with an error status
 
 
 def challenged(r):
-    """A bot challenge is a block whatever the status code (Cloudflare header, Cloudflare/DataDome/captcha body)."""
+    """A bot challenge is a block whatever the status code (Cloudflare header or challenge-page marker; a widget marker only with an error status)."""
     head = r.content[:8192]
-    return r.headers.get("cf-mitigated", "").lower() == "challenge" or any(m in head for m in CHALLENGE_MARKERS)
+    return (r.headers.get("cf-mitigated", "").lower() == "challenge" or any(m in head for m in CHALLENGE_MARKERS)
+            or (r.status_code >= 400 and any(m in head for m in WIDGET_MARKERS)))
 
 
 def pace(delay=0):

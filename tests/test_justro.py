@@ -475,3 +475,11 @@ def test_portal_requests_stay_on_the_documented_http_url(cli, capsys):
         get=[Resp(text=""), Resp(text=(FIX / "wsdl.xml").read_text())], post=[Resp(text=(FIX / "empty.xml").read_text())])
     capsys.readouterr()
     assert cli.calls and all(url.startswith("http://portalquery.just.ro/") for _, url in cli.calls), cli.calls
+
+
+def test_challenged_needs_a_challenge_marker_not_a_widget_word(cli):
+    page = "<html><form><div class='g-recaptcha'></div><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></form></html>"
+    assert not cli.mod.challenged(Resp(200, page))  # a normal page with a contact form and Cloudflare's JS script
+    assert cli.mod.challenged(Resp(403, page))  # the same markers with an error status
+    assert cli.mod.challenged(Resp(200, "<title>Just a moment...</title>"))
+    assert cli.mod.challenged(Resp(200, "", {"cf-mitigated": "challenge"}))
