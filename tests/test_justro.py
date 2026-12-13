@@ -443,3 +443,26 @@ def test_state_dir_follows_xdg_data_home(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "JUSTRO_HOME"} | {"XDG_DATA_HOME": str(tmp_path)}
     out = subprocess.run([sys.executable, str(ROOT / "justro.py"), "--json", "doctor"], capture_output=True, text=True, env=env).stdout
     assert json.loads(out)["data"]["home"] == str(tmp_path / "justro-cli")
+
+
+# Chaos matrix: corrupt cooldown, unrecognised 200 pages.
+@pytest.mark.parametrize("garbage", ["", "{not json", '"x"', "[]", '{"until": "soon"}'])
+def test_corrupt_cooldown_file_fails_closed_never_ok(cli, capsys, garbage):
+    (cli.home / "cooldown.json").write_text(garbage)
+    code = cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "dosar.xml").read_text())])
+    env = envelope(capsys)
+    assert code != 0 and env["ok"] is False and env["error"]["code"] and cli.calls == []
+
+
+@pytest.mark.parametrize("text", ["", "<html><body>Login</body></html>", "\x00\xff garbage", '{"error": "login"}',
+                                  "<?xml version='1.0'?><soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'/>"])
+def test_200_that_is_not_a_soap_answer_is_exit_4_not_ok(cli, capsys, text):
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(200, text)]) == 4
+    env = envelope(capsys)
+    assert env["ok"] is False and env["error"]["code"]
+
+
+def test_robots_5xx_is_unverified_not_ok(cli, capsys):
+    (cli.home / "robots.txt").unlink()
+    assert cli("--json", "nomenclator", get=[Resp(503)]) != 0
+    assert envelope(capsys)["ok"] is False and not any(c[0] == "post" for c in cli.calls)
