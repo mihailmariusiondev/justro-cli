@@ -466,3 +466,12 @@ def test_robots_5xx_is_unverified_not_ok(cli, capsys):
     (cli.home / "robots.txt").unlink()
     assert cli("--json", "nomenclator", get=[Resp(503)]) != 0
     assert envelope(capsys)["ok"] is False and not any(c[0] == "post" for c in cli.calls)
+
+
+# Incident test (03/12): the portal answers HTTP only (its HTTPS WSDL returns 525), so every request stays on the documented HTTP URL.
+def test_portal_requests_stay_on_the_documented_http_url(cli, capsys):
+    (cli.home / "robots.txt").unlink()
+    cli("--json", "dosar", "--parte", "Example Energy", "--inst", "TribunalulBUCURESTI",
+        get=[Resp(text=""), Resp(text=(FIX / "wsdl.xml").read_text())], post=[Resp(text=(FIX / "empty.xml").read_text())])
+    capsys.readouterr()
+    assert cli.calls and all(url.startswith("http://portalquery.just.ro/") for _, url in cli.calls), cli.calls
