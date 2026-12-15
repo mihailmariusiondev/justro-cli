@@ -162,11 +162,11 @@ def test_doctor_offline(cli, capsys):
 def test_no_write_verbs(cli, capsys):
     help_text = subprocess.run([sys.executable, str(ROOT / "justro.py"), "--help"], capture_output=True, text=True).stdout
     commands = set(re.search(r"\{([^}]+)\}", help_text).group(1).split(","))
-    assert commands == {"dosar", "sedinte", "nomenclator", "doctor", "selftest"}
+    assert commands == {"dosar", "sedinte", "nomenclator", "doctor", "selftest", "lege-search", "lege-get", "lege-links", "lege-nomenclator", "lege-latest"}
 
 
 def test_every_command_has_help():
-    for cmd in ("dosar", "sedinte", "nomenclator", "doctor", "selftest"):
+    for cmd in ("dosar", "sedinte", "nomenclator", "doctor", "selftest", "lege-search", "lege-get", "lege-links", "lege-nomenclator", "lege-latest"):
         r = subprocess.run([sys.executable, str(ROOT / "justro.py"), cmd, "--help"], capture_output=True, text=True)
         assert r.returncode == 0 and "usage:" in r.stdout
 
@@ -264,7 +264,7 @@ def test_offline_selftest_all_readers(cli, capsys):
     assert cli("selftest", "--json") == 0 and cli.calls == []
     checks = envelope(capsys)["data"]["checks"]
     assert {check["command"]: check["status"] for check in checks} == {
-        "doctor": "ok", "nomenclator": "ok", "dosar": "ok", "sedinte": "ok",
+        "doctor": "ok", "nomenclator": "ok", "lege-search": "ok", "dosar": "ok", "sedinte": "ok",
     }
 
 
@@ -500,3 +500,156 @@ def test_aliases_hints_and_fields(cli, capsys):
         assert word in e["message"] and e["next_step"] == fix
     assert cli("--json", "dosar", "--nr", "900001/999/2099", "--fields", "numr", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 2
     assert "Did you mean 'numar'?" in envelope(capsys)["error"]["next_step"]
+
+
+# ---- legislatie.just.ro (lege-*) -------------------------------------------------------------------------------
+
+LEGE = FIX / "lege"
+
+
+def lege_text(name):
+    return (LEGE / name).read_text()
+
+
+def lege_run(cli, *argv, get=(), post=()):
+    (cli.home / "robots-legislatie.txt").write_text("")  # fresh allow-all robots: no robots request
+    return cli(*argv, get=[Resp(text=t) if isinstance(t, str) else t for t in get], post=[Resp(text=t) if isinstance(t, str) else t for t in post])
+
+
+def test_lege_nomenclator_and_name_resolution(cli, capsys):
+    assert lege_run(cli, "--json", "lege-nomenclator", "types", get=[lege_text("home.html")]) == 0
+    values = envelope(capsys)["data"]["values"]
+    assert {"id": "5", "name": "ORDIN"} in values and len(values) == 3
+    # a name resolves to its id from the cached catalogue (no second request), '?' in the site's names stands for a lost diacritic
+    assert lege_run(cli, "--json", "lege-search", "--type", "ordin", "--issuer", "Agenția Națională Exemplu", "--title", "x",
+                    get=[lege_text("results_p2.html")]) == 0
+    url = cli.calls[-1][1]
+    assert "tipdoc=5" in url and "sectiuneact=40" in url and "titlu=x" in url
+    assert [c[1] for c in cli.calls].count("https://legislatie.just.ro/") == 1
+
+
+def test_lege_ambiguous_or_unknown_name_is_usage_with_ids(cli, capsys):
+    assert lege_run(cli, "--json", "lege-search", "--issuer", "Agentia Nationala", get=[lege_text("home.html")]) == 2
+    err = envelope(capsys)["error"]
+    assert err["code"] == "usage" and "40=" in err["next_step"] and "41=" in err["next_step"]
+    assert lege_run(cli, "--json", "lege-search", "--type", "nonesuch") == 2  # catalogue cached: nothing more is sent
+    assert "lege-nomenclator types" in envelope(capsys)["error"]["next_step"]
+
+
+def test_lege_search_builds_the_site_query_and_pages(cli, capsys):
+    pages = [lege_text("home.html"), lege_text("results_p1.html"), lege_text("results_p2.html")]
+    assert lege_run(cli, "--json", "lege-search", "--type", "5", "--number", "7/2025", "--text", "taxa", "--and", "impozit", "--or", "tva",
+                    "--issued-from", "2025-02-01", "--in-force-on", "2025-03-01", "--published-in", "Monitorul Oficial", "--published-number", "100",
+                    "--limit", "20", get=pages) == 0
+    env = envelope(capsys)
+    first, second = cli.calls[-2][1], cli.calls[-1][1]
+    assert "numardoc=7-2025" in first and "text1=taxa" in first and "op2=%C5%9Fi" in first and "text2=impozit" in first and "op3=sau" in first
+    assert "semnatinceputtext=2025%2F02%2F01" in first and "datainvigoaretext=2025%2F03%2F01" in first and "publicatnume=1" in first and "publicatnumar=100" in first
+    assert "rezultatePerPagina=5" in first and "page=2" in second  # 50 per request, then the next page link
+    data = env["data"]
+    assert (data["total"], data["count"], data["truncated"], env["outcome"]) == (3, 3, False, "ok")
+    first_act = data["acte"][0]
+    assert (first_act["id"], first_act["type"], first_act["number"], first_act["date"], first_act["issuer"]) == ("900001", "LEGE", "12", "2025-02-05", "PARLAMENTUL")
+    assert data["acte"][1]["type"] == "ORDIN (A)" and data["acte"][2]["number"] is None
+
+
+def test_lege_search_limit_truncates_and_fields(cli, capsys):
+    assert lege_run(cli, "--json", "lege-search", "--title", "exemplu", "--limit", "1", "--fields", "id,label", get=[lege_text("results_p1.html")]) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "truncated" and env["data"]["acte"] == [{"id": "900001", "label": "LEGE 12 05/02/2025"}] and len(cli.calls) == 1
+    assert "rezultatePerPagina" not in cli.calls[0][1]  # 10 per request is the site default
+
+
+def test_lege_search_empty_and_usage(cli, capsys):
+    assert lege_run(cli, "--json", "lege-search", "--title", "nothing", get=[lege_text("results_empty.html")]) == 0
+    assert envelope(capsys)["outcome"] == "empty"
+    for argv in (("lege-search",), ("lege-search", "--title", "a", "--in-force-on", "01/03/2025"), ("lege-search", "--number", "abc"),
+                 ("lege-search", "--title", "a", "--and", "1", "--and", "2", "--or", "3", "--or", "4")):
+        cli.calls.clear()
+        assert lege_run(cli, "--json", *argv) == 2 and cli.calls == [], argv
+        assert envelope(capsys)["error"]["code"] == "usage"
+
+
+def test_lege_get_reads_versions_and_text(cli, capsys):
+    assert lege_run(cli, "--json", "lege-get", "900001", "--text", get=[lege_text("act.html")]) == 0
+    data = envelope(capsys)["data"]
+    assert (data["id_act"], data["form"], data["issuer"], data["title"]) == ("900050", "consolidated", "PARLAMENTUL", "EXEMPLU DE LEGE din 5 februarie 2025")
+    assert data["versions"] == [{"date": "2025-06-01", "id": "900050", "current": True}, {"date": "2025-01-01", "id": "900040", "current": False},
+                                {"date": "2024-01-01", "id": "900030", "current": False}]
+    assert "Art. 1 Prima regula & a doua." in data["text"].splitlines() and data["text_chars"] == len(data["text"])
+    assert data["points_to"] == [{"id": "900001", "name": "LEGEA nr. 12/2025"}, {"id": "900002", "name": "ordinul"}]  # a short body: where the text may live
+    assert cli.calls[-1][1].endswith("/Public/DetaliiDocument/900001")
+
+
+def test_lege_get_at_date_opens_the_older_version(cli, capsys, tmp_path):
+    out = tmp_path / "act.txt"
+    assert lege_run(cli, "--json", "lege-get", "900001", "--at", "2025-03-01", "--text", "--out", str(out), get=[lege_text("act.html"), lege_text("act_old.html")]) == 0
+    data = envelope(capsys)["data"]
+    assert data["at"] == {"requested": "2025-03-01", "version": "2025-01-01"} and data["id_act"] == "900040"
+    assert "veche" in data["text"] and "veche" in out.read_text() and cli.calls[-1][1].endswith("/DetaliiDocument/900040")
+    assert lege_run(cli, "--json", "lege-get", "900001", "--at", "2020-01-01") == 4  # cached act: no oldest version that early
+    assert envelope(capsys)["error"]["code"] == "not_found"
+    assert lege_run(cli, "--json", "lege-get", "900001", "--out", str(out)) == 2  # never overwrites
+    assert lege_run(cli, "--json", "lege-get", "../x") == 2
+
+
+def test_lege_get_base_form_url_and_text_cut(cli, capsys):
+    assert lege_run(cli, "--json", "lege-get", "900001", "--base", "--text", "--max-chars", "10", get=[lege_text("act.html")]) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "truncated" and len(env["data"]["text"]) == 10 and env["data"]["form"] == "base"
+    assert cli.calls[-1][1].endswith("/DetaliiDocument/900001?isFormaDeBaza=True&rep=True")
+
+
+def test_lege_links_parses_rows_and_filters_section(cli, capsys):
+    assert lege_run(cli, "--json", "lege-links", "900001", "--kind", "suferite", "--kind", "refera", post=[lege_text("fisa.json"), lege_text("fisa_none.json")]) == 0
+    data = envelope(capsys)["data"]
+    assert data["counts"] == {"suferite": 2, "refera": 0}
+    assert data["suferite"][0] == {"section": "Actul", "relation": "MODIFICAT DE", "id": "900002", "label": "ORDIN 7 06/02/2025", "type": "ORDIN", "number": "7", "date": "2025-02-06"}
+    assert [c[1] for c in cli.calls] == ["https://legislatie.just.ro/Public/actiuniSuferite", "https://legislatie.just.ro/Public/referaPe"]
+    assert lege_run(cli, "--json", "lege-links", "900001", "--kind", "suferite", "--section", "art. 2") == 0  # same POST: cached
+    assert [r["id"] for r in envelope(capsys)["data"]["suferite"]] == ["900003"]
+    assert lege_run(cli, "--json", "lege-links", "900009", "--kind", "induse", post=[lege_text("fisa_none.json")]) == 0
+    assert envelope(capsys)["outcome"] == "empty"
+
+
+def test_lege_latest(cli, capsys):
+    assert lege_run(cli, "--json", "lege-latest", get=[lege_text("home.html")]) == 0
+    data = envelope(capsys)["data"]
+    assert [a["id"] for a in data["latest"]] == ["900001", "900002"] and data["latest"][1]["type"] == "ORDIN (A)"
+    assert data["codes"] == [{"id": "900100", "name": "Noul cod exemplu", "url": "https://legislatie.just.ro/Public/DetaliiDocument/900100"},
+                             {"id": None, "name": "Pdf", "url": "https://example.invalid/x.pdf"}]  # a file on another site has no act id
+
+
+def test_lege_not_found_page_and_redirect(cli, capsys):
+    missing = Resp(500, "<html><h2>Pagina nu a fost gasita</h2></html>")
+    assert lege_run(cli, "--json", "lege-get", "900099", get=[missing]) == 4
+    assert envelope(capsys)["error"]["code"] == "not_found"
+    assert lege_run(cli, "--json", "lege-get", "900098", get=[Resp(302, "")]) == 4
+    assert envelope(capsys)["outcome"] == "not_found"
+
+
+def test_lege_drift_names_the_missing_part(cli, capsys):
+    assert lege_run(cli, "--json", "lege-get", "900001", get=["<html><title>x - Portal Legislativ</title></html>"]) == 4
+    err = envelope(capsys)["error"]
+    assert err["code"] == "drift" and "act text block" in err["message"]
+
+
+@pytest.mark.parametrize("status,headers", [(403, {}), (429, {"Retry-After": "120"}), (200, {"cf-mitigated": "challenge"})])
+def test_lege_block_writes_its_own_cooldown(cli, capsys, status, headers):
+    assert lege_run(cli, "--json", "lege-latest", get=[Resp(status, "x", headers)]) == 5
+    assert envelope(capsys)["outcome"] == "blocked"
+    assert (cli.home / "cooldown-legislatie.json").exists() and not (cli.home / "cooldown.json").exists()
+    cli.calls.clear()
+    assert lege_run(cli, "--json", "lege-latest") == 5 and cli.calls == []  # durable
+    envelope(capsys)
+    assert cli("doctor", "--json") == 0
+    assert envelope(capsys)["data"]["legislatie"]["cooldown"]["active"]
+    assert lege_run(cli, "--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "empty.xml").read_text())]) == 0  # the SOAP host is not stopped
+    envelope(capsys)
+
+
+def test_lege_missing_robots_redirect_is_absent_not_a_block(cli, capsys):
+    assert cli("--json", "lege-latest", get=[Resp(302, ""), Resp(text=lege_text("home.html"))]) == 0
+    assert [c[1] for c in cli.calls] == ["https://legislatie.just.ro/robots.txt", "https://legislatie.just.ro/"]
+    assert (cli.home / "robots-legislatie.txt").read_text() == ""
+    envelope(capsys)

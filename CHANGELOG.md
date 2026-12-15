@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add the legislation portal (legislatie.just.ro): `lege-search`, `lege-get`, `lege-links`, `lege-nomenclator`, `lege-latest`, with its own cool-down and robots cache. Add `docs/COVERAGE.md`.
 - Use synthetic identifiers in examples and tests. Generate the README command reference from CLI help.
 - The state directory follows `$XDG_DATA_HOME` (same default as before).
 - Close SQLite connections when diagnostics and CLI commands finish.

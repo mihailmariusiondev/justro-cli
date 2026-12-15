@@ -1,8 +1,12 @@
 # JustRO CLI
 
-Read public records from Romania's court portal. The CLI retrieves known case
-references, court hearing calendars and the official codes used by the
-service. Case and calendar responses include the source and retrieval time.
+Read public records from Romania's court portal and legislation portal. The
+CLI retrieves known case references, court hearing calendars and the official
+codes used by the court service (`portalquery.just.ro`), and searches and reads
+the laws, decisions and orders of the legislation portal (`legislatie.just.ro`):
+text, consolidated versions at a date, amendments and references. Responses
+include the source and retrieval time. [docs/COVERAGE.md](docs/COVERAGE.md)
+lists every site feature and the command that covers it.
 
 ## Install
 
@@ -22,6 +26,9 @@ installation. Run `justro doctor --json` to see the installed version and
 justro nomenclator institutii
 justro dosar --nr 900001/999/2099 --json
 justro sedinte "$HEARING_DAY" --inst "$COURT_CODE" --json
+justro lege-search --type LEGE --number 286/2009 --json
+justro lege-get "$ACT_ID" --at 2024-01-01 --text --json
+justro lege-links "$ACT_ID" --kind suferite --json
 ```
 
 The example case reference is invented. Set `HEARING_DAY` to a date in
@@ -46,6 +53,32 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
   GET requests. The optional `--live-soap` adds two SOAP reads using inputs
   supplied through the environment.
 
+- `lege-search` queries the legislation portal's advanced search: `--title`,
+  `--text` with `--and`/`--or` terms (wildcards `*` and `?`), `--type`,
+  `--number N` or `N/YYYY`, signing dates (`--issued-from/--issued-to`),
+  `--published-in`, `--published-number`, publication dates, `--in-force-on`
+  and `--issuer`. Types, publications and issuers are given as ids or names
+  (`lege-nomenclator types|publications|issuers` lists them; an ambiguous name
+  exits 2 with the ids). It returns 50 acts per request (`--limit`, `--all`,
+  `--fields`) with `total` and `truncated`. `--issuer` and the publication
+  filters also cover the site's "other acts by this issuer / from this
+  publication" lists.
+- `lege-get ID` reads one act: title, issuer, publication, the consolidation
+  history (`versions`, each with its own id), and with `--text` the text
+  (cut at `--max-chars`, default 20000; `--out FILE` saves all of it).
+  `--at YYYY-MM-DD` opens the version in force on that day; `--base` the form
+  as first published. Some laws only point at the act that holds their text
+  (a law that publishes a code): `points_to` names it.
+- `lege-links ID` lists the portal's "fisa act": `suferite` (amended by),
+  `induse` (amends), `refera` (refers to) and `referit` (referred by), each row
+  with the article, the relation and the other act's id; `--kind` picks one,
+  `--section "ART. 35"` filters rows. Use the base act id from `lege-search`.
+- `lege-latest` lists the newest acts in Monitorul Oficial and the main codes
+  shown on the portal's home page.
+
+The legislation text is the portal's informative version; only the printed
+Monitorul Oficial is authentic (the portal's terms say so).
+
 The public registry has incomplete coverage, particularly for older records.
 An empty result only means the portal returned no matching record.
 
@@ -55,6 +88,12 @@ The official portal publishes an HTTP endpoint. HTTPS returns 525 for its
 WSDL, so the client accepts HTTP for robots.txt, WSDL and SOAP requests.
 Query parameters and returned records travel without transport encryption. Request starts are spaced by at
 least ten seconds. Robots rules and any active cooldown are respected.
+
+The legislation portal is read over HTTPS, one request at a time on the same
+ten-second clock as the court service, with its own robots.txt cache
+(`robots-legislatie.txt`; the site answers a missing robots.txt with a redirect,
+read as no rules) and its own cool-down file (`cooldown-legislatie.json`): a
+block on one portal does not stop the other.
 
 The environment variable `JUSTRO_HOME` selects the local state directory
 (default `${XDG_DATA_HOME:-~/.local/share}/justro-cli`). It contains raw XML and a SQLite index
@@ -80,7 +119,7 @@ envelope and on stderr. A missing or malformed required field returns
 - 1 — Local failure
 - 2 — Invalid usage
 - 3 — Unused for this anonymous service
-- 4 — Upstream failure, SOAP fault or response shape change
+- 4 — Upstream failure, SOAP fault, response shape change, or an act id the legislation portal does not have
 - 5 — Access block, cooldown or robots refusal
 
 ## Command reference
@@ -91,7 +130,8 @@ Run `justro COMMAND --help` for flag descriptions.
 
 ```text
 usage: justro [-h] [--json] [--fresh] [--max-age MAX_AGE]
-       {dosar,sedinte,nomenclator,doctor,selftest} ...
+       {dosar,sedinte,nomenclator,lege-search,lege-get,lege-links,lege-nomenclator,lege-latest,doctor,selftest}
+       ...
 ```
 
 **`dosar`**
@@ -105,8 +145,8 @@ usage: justro dosar [-h] [--json] [--fresh] [--max-age MAX_AGE] [--nr NR] [--par
 **`sedinte`**
 
 ```text
-usage: justro sedinte [-h] [--json] [--fresh] [--max-age MAX_AGE] --inst INST [--limit LIMIT] [--all] [--fields A,B]
-       day
+usage: justro sedinte [-h] [--json] [--fresh] [--max-age MAX_AGE] --inst INST [--limit LIMIT]
+       [--all] [--fields A,B] day
 ```
 
 **`nomenclator`**
@@ -114,6 +154,43 @@ usage: justro sedinte [-h] [--json] [--fresh] [--max-age MAX_AGE] --inst INST [-
 ```text
 usage: justro nomenclator [-h] [--json] [--fresh] [--max-age MAX_AGE]
        [{institutii,categorii,stadii,documente}]
+```
+
+**`lege-search`**
+
+```text
+usage: justro lege-search [-h] [--json] [--fresh] [--max-age MAX_AGE] [--title TITLE] [--text
+       TEXT] [--and TERM] [--or TERM] [--type TYPE] [--number NUMBER] [--issued-from
+       ISSUED_FROM] [--issued-to ISSUED_TO] [--published-in PUBLISHED_IN] [--published-number
+       PUBLISHED_NUMBER] [--published-from PUBLISHED_FROM] [--published-to PUBLISHED_TO]
+       [--in-force-on IN_FORCE_ON] [--issuer ISSUER] [--limit LIMIT] [--all] [--fields A,B]
+```
+
+**`lege-get`**
+
+```text
+usage: justro lege-get [-h] [--json] [--fresh] [--max-age MAX_AGE] [--at AT] [--base] [--text]
+       [--max-chars MAX_CHARS] [--out OUT] id
+```
+
+**`lege-links`**
+
+```text
+usage: justro lege-links [-h] [--json] [--fresh] [--max-age MAX_AGE] [--kind
+       {suferite,induse,refera,referit}] [--section SECTION] id
+```
+
+**`lege-nomenclator`**
+
+```text
+usage: justro lege-nomenclator [-h] [--json] [--fresh] [--max-age MAX_AGE]
+       [{types,publications,issuers}]
+```
+
+**`lege-latest`**
+
+```text
+usage: justro lege-latest [-h] [--json] [--fresh] [--max-age MAX_AGE]
 ```
 
 **`doctor`**

@@ -10,6 +10,7 @@ import urllib.robotparser
 import xml.etree.ElementTree as ET
 import requests
 
+import justro_lege as lege
 from justro_shape import ENUMS, ENUM_VALIDATOR, NS, OPERATIONS, SOAP, WSDL, XSD, missing_optional, schema_errors, soap_records
 
 URL = "http://portalquery.just.ro/query.asmx"
@@ -45,8 +46,19 @@ def show(data):
             print("   cale de atac", (c.get("dataDeclarare") or "")[:10], c.get("tipCaleAtac"), "|", (c.get("parteDeclaratoare") or "").strip(" ,"))
     for s in data.get("sedinte", []):
         print((s["data"] or "")[:10], s.get("ora"), s.get("departament"), "complet", s.get("complet"), "|", ", ".join(f'{d["numar"]} ({d.get("stadiuProcesualNume")})' for d in s.get("dosare") or []))
+    for a in data.get("acte", []):
+        print(a["id"], a["label"], "|", a["issuer"] or "", "|", a["published_in"] or "")
+    if "latest" in data:
+        print("\n".join([f'{a["id"]} {a["label"]}' for a in data["latest"]] + [f'{c["id"] or "-"} {c["name"]} {c["url"]}' for c in data["codes"]]))
+    if "versions" in data:
+        print(data["label"], "|", data["title"] or "", "|", data["issuer"] or "", "|", data["published_in"] or "")
+        print("versions:", ", ".join(f'{v["date"]}={v["id"]}' for v in data["versions"]) or "none")
+        print(data.get("text") or f'text: {data["text_chars"]} characters (use --text or --out FILE)')
+    for kind in lege.REL_KINDS:
+        for r in data.get(kind, []) if "counts" in data else []:
+            print(kind, r["section"], r["relation"], r["id"], r["label"])
     if "values" in data:
-        print("\n".join(data["values"]))
+        print("\n".join(v if isinstance(v, str) else f'{v["id"]}={v["name"]}' for v in data["values"]))
     if "checks" in data:
         print("COMMAND       STATUS REASON")
     for check in data.get("checks", []):
@@ -115,11 +127,11 @@ def retry_after(headers, default):
         return default
 
 
-def blocked(message, headers=None, default=6 * 3600):
+def blocked(message, headers=None, default=6 * 3600, cooldown=COOLDOWN):
     """Terminal refusal: write the cool-down every later run honours, then halt (exit 5)."""
     until = time.time() + retry_after(headers or {}, default)
     os.makedirs(HOME, exist_ok=True)
-    save(COOLDOWN, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}))
+    save(cooldown, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}))
     return Failure(f"{message}; cool-down until {stamp(until)}", "blocked", 5)
 
 
@@ -134,14 +146,14 @@ def challenged(r):
             or (r.status_code >= 400 and any(m in head for m in WIDGET_MARKERS)))
 
 
-def pace(delay=0):
+def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
     os.makedirs(HOME, exist_ok=True)
-    with open(f"{HOME}/request-clock", "a+") as clock:
+    with open(f"{HOME}/request-clock", "a+") as clock:  # one clock for both hosts: never two requests within ten seconds
         fcntl.flock(clock, fcntl.LOCK_EX)  # the clock lock also guards the cool-down check across processes
-        if os.path.exists(COOLDOWN):
-            cool = json.load(open(COOLDOWN))
+        if os.path.exists(cooldown):
+            cool = json.load(open(cooldown))
             if cool["until"] > time.time():
-                raise Failure(f"portalquery.just.ro is cooling down until {cool['until_utc']} ({cool['reason']})", "blocked", 5)
+                raise Failure(f"{host} is cooling down until {cool['until_utc']} ({cool['reason']})", "blocked", 5)
         clock.seek(0)
         last = float(clock.read() or 0)
         time.sleep(max(0, last + max(delay, 10) - time.time()))
@@ -415,12 +427,14 @@ def doctor(live):
     last = float(open(clock).read() or 0) if os.path.exists(clock) else None
     return {"version": VERSION, "python": sys.version.split()[0], "requests": requests.__version__, "service": URL, "live_check": live,
             "home": HOME, "home_env": "JUSTRO_HOME" in os.environ,
-            "config_names": ["JUSTRO_HOME"], "auth_source": "none", "secret_names": [], "credentials": "none: anonymous SOAP, no login, token or cookie",
+            "config_names": ["JUSTRO_HOME"], "auth_source": "none", "secret_names": [], "credentials": "none: anonymous SOAP and web pages, no login, token or cookie",
             "cache": {**info(f"{HOME}/cache.sqlite"), "entries": index[0] if index else 0, "oldest_utc": index[1] if index else None, "newest_utc": index[2] if index else None,
                       "raw_files": len(raw), "raw_bytes": sum(os.path.getsize(f) for f in raw if os.path.exists(f)), "default_max_age_s": 86400},
             "robots": {**info(robots), "policy": policy, "note": "written on the first live request; a cache hit never reads it"},
             "request_clock": {**info(clock), "last_request_utc": stamp(last) if last else None, "seconds_since": round(time.time() - last) if last else None},
             "cooldown": next(({**c, "active": c["until"] > time.time()} for c in [json.load(open(COOLDOWN))]), None) if os.path.exists(COOLDOWN) else None,
+            "legislatie": {"service": lege.BASE, "robots": info(f"{HOME}/robots-legislatie.txt"),
+                           "cooldown": next(({**c, "active": c["until"] > time.time()} for c in [json.load(open(f"{HOME}/cooldown-legislatie.json"))]), None) if os.path.exists(f"{HOME}/cooldown-legislatie.json") else None},
             "exit_codes": EXIT_CODES}
 
 
@@ -497,6 +511,9 @@ def selftest(live, live_soap=False, *, warnings=None):
                              "<categorieCaz>Civil</categorieCaz><stadiuProcesual>Fond</stadiuProcesual>"),
             "CautareSedinte": ("Sedinta", "<data>2025-03-01T00:00:00</data><complet>C1</complet>"),
         }
+        sample = ('<p>x</p><div class="search_result_item"><p><a href="/Public/DetaliiDocument/1">1. LEGE 1 01/01/2025</a></p><p>x</p></div><hr />'
+                  '<div class="panel-footer"> 1 document(e) găsit(e) </div>')
+        check("lege-search", lambda: f"{len(lege.parse_results(sample)[1])} synthetic act row checked")
         for op, (tag, fields) in samples.items():
             xml = (f'<Envelope xmlns="{SOAP[1:-1]}"><Body><{op}Response xmlns="{NS}">'
                    f'<{op}Result><{tag}>{fields}</{tag}></{op}Result></{op}Response></Body></Envelope>')
@@ -541,6 +558,38 @@ def run():
     s.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each session")
     n = sub.add_parser("nomenclator", parents=[common], help="valid values of the service's enums, read from the WSDL")
     n.add_argument("kind", nargs="?", choices=ENUMS, default="institutii")
+    ls = sub.add_parser("lege-search", parents=[common], help="search legislatie.just.ro (laws, decisions, orders...) by title, text, type, number, dates, issuer, publication")
+    ls.add_argument("--title", help="words in the title; * = any letters, ? = one letter, quotes = exact phrase")
+    ls.add_argument("--text", help="words in the text of the act (same wildcards)")
+    ls.add_argument("--and", dest="and_", action="append", metavar="TERM", help="another text term that must also appear (repeatable; at most 3 with --or)")
+    ls.add_argument("--or", dest="or_", action="append", metavar="TERM", help="another text term that may appear instead (repeatable)")
+    ls.add_argument("--type", help="document type: id or name (LEGE, HOTARARE, ORDIN, ...; list: `justro lege-nomenclator types`)")
+    ls.add_argument("--number", help="document number, N or N/YYYY (the year is the signing year)")
+    ls.add_argument("--issued-from", help="signed on or after YYYY-MM-DD")
+    ls.add_argument("--issued-to", help="signed on or before YYYY-MM-DD")
+    ls.add_argument("--published-in", help="id or name: Monitorul Oficial, Buletinul Oficial, ... (`lege-nomenclator publications`)")
+    ls.add_argument("--published-number", help="issue number of the publication")
+    ls.add_argument("--published-from", help="published on or after YYYY-MM-DD")
+    ls.add_argument("--published-to", help="published on or before YYYY-MM-DD")
+    ls.add_argument("--in-force-on", help="only acts in force on YYYY-MM-DD")
+    ls.add_argument("--issuer", help="issuing body: id or name (`lege-nomenclator issuers`); also lists 'other acts by this issuer'")
+    ls.add_argument("--limit", "--amount", "--count", "--max", type=int, help="keep at most N acts (default 50, 50 per request)")
+    ls.add_argument("--all", "--all-pages", action="store_true", help=f"no row cap (stops after {lege.MAX_PAGES} pages)")
+    ls.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each act (id,label,type,number,date,issuer,published_in,in_force_from,summary,url)")
+    lg = sub.add_parser("lege-get", parents=[common], help="one act of legislatie.just.ro: title, issuer, publication, consolidation history and (with --text) its text")
+    lg.add_argument("id", help="act id from `lege-search` or a version id from this command")
+    lg.add_argument("--at", help="the consolidated version in force on YYYY-MM-DD (the latest version on or before it)")
+    lg.add_argument("--base", action="store_true", help="the base form as published, not the consolidated one")
+    lg.add_argument("--text", action="store_true", help="include the act text")
+    lg.add_argument("--max-chars", type=int, default=20000, help="with --text: cut the text at N characters (default 20000, 0 = all)")
+    lg.add_argument("--out", help="save the whole text to this new file")
+    ll = sub.add_parser("lege-links", parents=[common], help="how acts relate: amended by (suferite), amends (induse), refers to (refera), referred by (referit)")
+    ll.add_argument("id", help="act id: the base act id from `lege-search`, or `id_act` from `lege-get` for a consolidated version")
+    ll.add_argument("--kind", choices=list(lege.REL_KINDS), action="append", help="one relation (repeatable; default all four)")
+    ll.add_argument("--section", help="only rows about this article, e.g. 'ART. 35'")
+    ln = sub.add_parser("lege-nomenclator", parents=[common], help="catalogues of legislatie.just.ro: document types, publications, issuers")
+    ln.add_argument("kind", nargs="?", choices=list(lege.NOMENCLATORS), default="types")
+    sub.add_parser("lege-latest", parents=[common], help="latest acts published in Monitorul Oficial and the main codes (the portal's home page)")
     o = sub.add_parser("doctor", parents=[common], help="offline state report: cache, robots.txt, request clock (no network unless --live)")
     o.add_argument("--live", action="store_true", help="make one robots.txt request")
     t = sub.add_parser("selftest", parents=[common], help="check all readers with synthetic samples or live GETs")
@@ -556,6 +605,29 @@ def run():
     if limit is None and a.cmd in ("dosar", "sedinte") and not (a.all or getattr(a, "split", False)):
         limit = LIMIT  # bounded by default; --all or --split asks for everything
     warnings = []
+    if a.cmd.startswith("lege-"):
+        lege.J = sys.modules[__name__]
+        if a.cmd == "lege-search":
+            if limit is None:
+                limit = None if a.all else 50
+            filters = {k: getattr(a, k, None) for k in ("title", "text", "type", "number", "issued_from", "issued_to", "published_in", "published_number", "published_from", "published_to", "in_force_on", "issuer")}
+            data = lege.search({**filters, "and": a.and_, "or": a.or_}, None if a.all else limit, age)
+            data["acte"] = project(data["acte"], a.fields)
+            out(True, data, json_out=j, outcome="truncated" if data["truncated"] else "ok" if data["acte"] else "empty")
+        elif a.cmd == "lege-get":
+            if a.max_chars < 0:
+                raise Failure("--max-chars must be >= 0", "usage", 2)
+            if a.out and (not os.path.isabs(a.out) or os.path.exists(a.out)):
+                raise Failure("--out must be a new absolute path", "usage", 2)
+            data = lege.act(a.id, base=a.base, at=a.at, include_text=a.text, max_chars=a.max_chars, out=a.out, max_age=age)
+            out(True, data, json_out=j, outcome="truncated" if data.get("text_truncated") else "ok")
+        elif a.cmd == "lege-links":
+            data = lege.relations(a.id, a.kind or list(lege.REL_KINDS), a.section, age)
+            out(True, data, json_out=j, outcome="ok" if sum(data["counts"].values()) else "empty")
+        elif a.cmd == "lege-nomenclator":
+            out(True, lege.nomenclator(a.kind, age), json_out=j)
+        else:
+            out(True, lege.latest(age), json_out=j)
     if a.cmd == "selftest":
         if a.live_soap and not a.live:
             raise Failure("--live-soap requires --live", "usage", 2)

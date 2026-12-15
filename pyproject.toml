@@ -7,7 +7,7 @@ name = "justro-cli"
 version = "2.1.0"
 license = "MIT"
 license-files = ["LICENSE"]
-description = "Read-only client for the Romanian court portal SOAP service (portalquery.just.ro)."
+description = "Read-only client for the Romanian court portal SOAP service (portalquery.just.ro) and the legislation portal (legislatie.just.ro)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["requests==2.34.2", "jsonschema==4.26.0"]
@@ -19,7 +19,7 @@ justro = "justro:main"
 dev = ["pytest==9.2.0", "pytest-socket==0.8.1"]
 
 [tool.setuptools]
-py-modules = ["justro", "justro_shape"]
+py-modules = ["justro", "justro_shape", "justro_lege"]
 
 [tool.pytest.ini_options]
 addopts = "--disable-socket"
