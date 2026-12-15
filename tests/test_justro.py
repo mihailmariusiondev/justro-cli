@@ -483,3 +483,20 @@ def test_challenged_needs_a_challenge_marker_not_a_widget_word(cli):
     assert cli.mod.challenged(Resp(403, page))  # the same markers with an error status
     assert cli.mod.challenged(Resp(200, "<title>Just a moment...</title>"))
     assert cli.mod.challenged(Resp(200, "", {"cf-mitigated": "challenge"}))
+
+
+def test_aliases_hints_and_fields(cli, capsys):
+    dosar = [Resp(text=(FIX / "dosar.xml").read_text())]
+    assert cli("--json", "dosar", "--numar", "900001/999/2099", "--fields", "numar,stadiu", post=dosar) == 0
+    d = envelope(capsys)["data"]["dosare"][0]
+    assert set(d) == {"numar", "stadiu"}
+    assert cli("--json", "dosar", "--number", "900001/999/2099", "--amount", "1", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    assert envelope(capsys)["data"]["count"] == 1
+    for argv, word, fix in ((("--json", "dosr", "--nr", "1/2/2020"), "dosr", "Did you mean `justro --json dosar --nr 1/2/2020`?"),
+                            (("--json", "dosar", "--prte", "X"), "--prte", "Did you mean `justro --json dosar --parte X`?"),
+                            (("--json", "dosar", "--zzz"), "--zzz", "Run `justro dosar --help`.")):
+        assert cli(*argv) == 2
+        e = envelope(capsys)["error"]
+        assert word in e["message"] and e["next_step"] == fix
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", "--fields", "numr", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 2
+    assert "Did you mean 'numar'?" in envelope(capsys)["error"]["next_step"]

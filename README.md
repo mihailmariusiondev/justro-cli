@@ -29,8 +29,12 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
 
 - `dosar` returns the court, subject, stage, sessions and appeals for a known
   reference. Closed registration or modification windows can also be used for
-  court-scoped queries. Use `--split` to subdivide a capped window and `--limit`
-  to bound the output. A capped single-day slice stays marked as truncated.
+  court-scoped queries. Use `--split` to subdivide a capped window. The output
+  is bounded: `--limit` (default 200; `--all` or `--split` lift the cap) and
+  `--fields numar,stadiu` keeps only those keys of each dosar. A capped
+  single-day slice stays marked as truncated. `--number` and `--numar` are
+  aliases of `--nr`; `--amount`, `--count` and `--max` of `--limit`. A usage
+  error names the bad flag and `error.next_step` carries the corrected command.
 - `sedinte` returns a court's daily agenda, including panels, times and
   scheduled case references. The service supplies hearing outcomes and
   document metadata where available.
@@ -95,13 +99,13 @@ usage: justro [-h] [--json] [--fresh] [--max-age MAX_AGE]
 ```text
 usage: justro dosar [-h] [--json] [--fresh] [--max-age MAX_AGE] [--nr NR] [--parte PARTE]
        [--obiect OBIECT] [--inst INST] [--from START] [--to STOP] [--modified-from MSTART]
-       [--modified-to MSTOP] [--split] [--limit LIMIT]
+       [--modified-to MSTOP] [--split] [--limit LIMIT] [--all] [--fields A,B]
 ```
 
 **`sedinte`**
 
 ```text
-usage: justro sedinte [-h] [--json] [--fresh] [--max-age MAX_AGE] --inst INST [--limit LIMIT]
+usage: justro sedinte [-h] [--json] [--fresh] [--max-age MAX_AGE] --inst INST [--limit LIMIT] [--all] [--fields A,B]
        day
 ```
 

@@ -5,7 +5,7 @@
 # ///
 """portalquery.just.ro (Portal instantelor) read-only SOAP client: cached, rate-limited, JSON envelope."""
 from contextlib import closing
-import argparse, datetime, email.utils, fcntl, hashlib, html, json, os, re, sqlite3, sys, tempfile, time
+import argparse, datetime, difflib, email.utils, fcntl, hashlib, html, json, os, re, shlex, sqlite3, sys, tempfile, time
 import urllib.robotparser
 import xml.etree.ElementTree as ET
 import requests
@@ -342,12 +342,52 @@ def institutions(value):
     return value
 
 
+ROOT = []  # the top-level parser, for the hint of a usage error raised by a sub-parser
+
+
+def hint(parser, argv, message):
+    """next_step of an argparse error: the full corrected command when a valid word is close to the bad one, else the --help to run.
+    Same function as cli_session.cli.hint (this CLI does not depend on cli-session). shortcut: reads argparse's private _actions."""
+    sub, path = parser, [parser.prog]
+    for tok in argv:
+        for a in sub._actions:
+            if isinstance(a, argparse._SubParsersAction) and tok in a.choices:
+                sub = a.choices[tok]
+                path.append(tok)
+                break
+    bad = re.match(r"unrecognized arguments: (\S+)", message) or re.search(r"invalid choice: '([^']*)'", message)
+    if bad:
+        word = bad[1].split("=")[0]
+        if word.startswith("-"):
+            pool = [s for a in sub._actions for s in a.option_strings]
+        else:
+            pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
+        close = difflib.get_close_matches(word, pool, 1, 0.6)
+        if close:
+            return "Did you mean `%s`?" % shlex.join([parser.prog] + [close[0] + t[len(word):] if t.split("=")[0] == word else t for t in argv])
+    return f"Run `{' '.join(path)} --help`."
+
+
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **{"allow_abbrev": False, **kwargs})  # an abbreviation must never resolve to another flag
 
     def error(self, message):
-        raise Failure(message, "usage", 2)
+        raise Failure(message, "usage", 2, next_step=hint(ROOT[0], sys.argv[1:], message) if ROOT else None)
+
+
+def fields(value):
+    return [f for f in value.split(",") if f]
+
+
+def project(rows, wanted):
+    known = {key for row in rows for key in row}
+    for field in wanted or ():
+        if rows and field not in known:
+            close = difflib.get_close_matches(field, sorted(known), 1, 0.6)
+            raise Failure(f"unknown field {field!r} in --fields", "usage", 2,
+                          next_step=(f"Did you mean {close[0]!r}? " if close else "") + "The fields of this command's rows: " + ", ".join(sorted(known)) + ".")
+    return [{field: row.get(field) for field in wanted} for row in rows] if wanted else rows
 
 
 def stamp(t):
@@ -465,6 +505,7 @@ def selftest(live, live_soap=False, *, warnings=None):
     return {"live": live, "checks": checks}
 
 
+LIMIT = 200  # default row cap of dosar and sedinte
 EXIT_CODES = {"0": "ok (outcome ok, empty, not_found or truncated)", "1": "local failure", "2": "usage (also an --inst that is not in the WSDL)", "3": "not used: the service has no credentials, so a 401/403 is exit 5",
               "4": "upstream: network or 5xx after retries (retryable true), SOAP fault (not retried, retryable false), response drift",
               "5": "blocked: 401/403, 429 (Retry-After honoured) or challenge write cooldown.json, which stops every later run until it ends; a robots.txt refusal writes none and is re-read when the 24 h robots cache expires"}
@@ -477,9 +518,10 @@ def run():
     common.add_argument("--max-age", type=int, help="cache freshness in seconds (default 86400)")
     ap = Parser(parents=[common], description="Read-only client for portalquery.just.ro (dosare and court sessions). Data is sparse before about 2018 (see README). --json, --fresh and --max-age work before or after the command.",
                 epilog="Exit codes: 0 ok, 1 local failure, 2 usage, 3 not used, 4 upstream (network/5xx retryable, SOAP fault), 5 blocked (403/429/challenge with cool-down; robots.txt refusal without). Cache: $JUSTRO_HOME or ${XDG_DATA_HOME:-~/.local/share}/justro-cli.")
+    ROOT[:] = [ap]
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=Parser)
     d = sub.add_parser("dosar", parents=[common], help="search by number, party name, object and/or date windows; >=1000 hits are truncated by the service, use --split")
-    d.add_argument("--nr", help="court case reference (N/COURT/YYYY)")
+    d.add_argument("--nr", "--number", "--numar", help="court case reference (N/COURT/YYYY)")
     d.add_argument("--parte", help="optional party-name substring filter")
     d.add_argument("--obiect", help="case object (subject) text")
     d.add_argument("--inst", help=f"{INST_HELP}; omit for a national search")
@@ -488,11 +530,15 @@ def run():
     d.add_argument("--modified-from", dest="mstart", help="YYYY-MM-DD last-modified window (CautareDosare2)")
     d.add_argument("--modified-to", dest="mstop", help="YYYY-MM-DD, inclusive")
     d.add_argument("--split", action="store_true", help="split bounded registration or modification date windows when capped")
-    d.add_argument("--limit", type=int, help="keep at most N (>= 1) dosare; with --split, stop splitting once N are in (outcome truncated); omit for complete results")
+    d.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) dosare (default {LIMIT}, none with --all or --split); with --split, stop splitting once N are in (outcome truncated)")
+    d.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
+    d.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each dosar (for example numar,institutie,stadiu)")
     s = sub.add_parser("sedinte", parents=[common], help="court sessions of one day: department, panel, hour and the dosare listed (no parties)")
     s.add_argument("day", help="YYYY-MM-DD")
     s.add_argument("--inst", required=True, help=INST_HELP)
-    s.add_argument("--limit", type=int, help="keep at most N (>= 1) sessions (outcome truncated)")
+    s.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) sessions (default {LIMIT}; outcome truncated)")
+    s.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
+    s.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each session")
     n = sub.add_parser("nomenclator", parents=[common], help="valid values of the service's enums, read from the WSDL")
     n.add_argument("kind", nargs="?", choices=ENUMS, default="institutii")
     o = sub.add_parser("doctor", parents=[common], help="offline state report: cache, robots.txt, request clock (no network unless --live)")
@@ -507,6 +553,8 @@ def run():
     limit = getattr(a, "limit", None)
     if limit is not None and limit < 1:
         raise Failure("--limit must be >= 1", "usage", 2)
+    if limit is None and a.cmd in ("dosar", "sedinte") and not (a.all or getattr(a, "split", False)):
+        limit = LIMIT  # bounded by default; --all or --split asks for everything
     warnings = []
     if a.cmd == "selftest":
         if a.live_soap and not a.live:
@@ -534,6 +582,7 @@ def run():
         if limit and len(r) > limit:
             r, capped = r[:limit], True
         # not_found = a lookup by number matched nothing; empty = a search matched nothing. Neither proves the dosar does not exist (README: sparse before 2018).
+        r = project(r, a.fields)
         outcome = "truncated" if capped else "ok" if r else "not_found" if a.nr else "empty"
         data = {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "dosare": r}
         if not r:
@@ -544,7 +593,7 @@ def run():
     r = [{**x, "source_url": URL, "source_op": "CautareSedinte", "retrieved_utc": ts} for x in records]
     # shortcut: the 1000-row cap is only documented for dosare; no day/court seen reaches it (max 161 sessions, 1130 listed dosare), and a day plus a court cannot be split further
     capped = len(r) >= 1000 or bool(limit and len(r) > limit)
-    r = r[:limit] if limit else r
+    r = project(r[:limit] if limit else r, a.fields)
     out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "sedinte": r}, json_out=j, outcome="truncated" if capped else "ok" if r else "empty", warnings=warnings)
 
 
