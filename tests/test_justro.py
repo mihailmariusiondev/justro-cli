@@ -545,7 +545,7 @@ def test_lege_search_builds_the_site_query_and_pages(cli, capsys):
     first, second = cli.calls[-2][1], cli.calls[-1][1]
     assert "numardoc=7-2025" in first and "text1=taxa" in first and "op2=%C5%9Fi" in first and "text2=impozit" in first and "op3=sau" in first
     assert "semnatinceputtext=2025%2F02%2F01" in first and "datainvigoaretext=2025%2F03%2F01" in first and "publicatnume=1" in first and "publicatnumar=100" in first
-    assert "rezultatePerPagina=5" in first and "page=2" in second  # 50 per request, then the next page link
+    assert "rezultatePerPagina" not in first and "page=2" in second  # the site's own 10 per page, then the next page link
     data = env["data"]
     assert (data["total"], data["count"], data["truncated"], env["outcome"]) == (3, 3, False, "ok")
     first_act = data["acte"][0]
@@ -653,3 +653,67 @@ def test_lege_missing_robots_redirect_is_absent_not_a_block(cli, capsys):
     assert [c[1] for c in cli.calls] == ["https://legislatie.just.ro/robots.txt", "https://legislatie.just.ro/"]
     assert (cli.home / "robots-legislatie.txt").read_text() == ""
     envelope(capsys)
+
+
+# ---- rule 16: request budget and cursors -------------------------------------------------------------------------
+
+def test_lege_search_stops_at_20_requests_and_resumes_at_the_cursor(cli, capsys):
+    page = lege_text("results_p1.html")  # an endless site: every page says there is a next one
+    assert lege_run(cli, "--json", "lege-search", "--title", "x", "--limit", "1000", get=[page] * 30) == 0
+    env = envelope(capsys)
+    pages = [c[1] for c in cli.calls if "RezultateCautare" in c[1]]
+    assert len(cli.calls) == 20 and "rezultatePerPagina" not in pages[0] and "page=20" in pages[-1]
+    assert (env["outcome"], env["data"]["next_cursor"], env["data"]["requests"]) == ("truncated", "21", 20)
+    cli.calls.clear()
+    assert lege_run(cli, "--json", "lege-search", "--title", "x", "--limit", "1000", "--cursor", "21", get=[page] * 30) == 0
+    assert "page=21" in cli.calls[0][1] and envelope(capsys)["data"]["next_cursor"] == "41"
+
+
+def test_lege_search_all_stops_at_200_requests(cli, capsys):
+    assert lege_run(cli, "--json", "lege-search", "--title", "x", "--all", get=[lege_text("results_p1.html")] * 250) == 0
+    assert len(cli.calls) == 200 and envelope(capsys)["data"]["next_cursor"] == "201"
+
+
+def test_lege_search_dry_run_sends_nothing(cli, capsys):
+    assert lege_run(cli, "--json", "lege-search", "--title", "x", "--limit", "30", "--dry-run") == 0
+    env = envelope(capsys)
+    assert cli.calls == [] and env["outcome"] == "preview" and (env["data"]["estimated_requests"], env["data"]["max_requests"]) == (3, 20)
+
+
+def capped_window(cli, monkeypatch):
+    """A SOAP service whose every window of more than one day answers the 1000-row cap."""
+    row = re.search(r"<Dosar>.*</Dosar>", (FIX / "dosar.xml").read_text(), re.S)[0]
+    head, tail = (FIX / "dosar.xml").read_text().split(row)
+
+    def post(url, data=None, **kw):
+        cli.calls.append(("post", url))
+        start, stop = (re.search(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[1] for t in ("dataStart", "dataStop"))
+        return Resp(text=head + row * (1000 if start < stop else 1) + tail)
+    monkeypatch.setattr(cli.mod.requests, "post", post)
+
+
+def test_dosar_split_stops_at_20_requests_with_a_window_cursor(cli, capsys, monkeypatch):
+    capped_window(cli, monkeypatch)
+    assert cli("--json", "dosar", "--from", "2026-01-01", "--to", "2026-12-31", "--split") == 0
+    env = envelope(capsys)
+    assert len(cli.calls) == 20 and env["outcome"] == "truncated" and env["data"]["requests"] == 20
+    cursor = env["data"]["next_cursor"]
+    assert "2026-01-01" < cursor <= "2026-12-31"
+    cli.calls.clear()
+    assert cli("--json", "dosar", "--from", "2026-01-01", "--to", "2026-12-31", "--split", "--cursor", cursor) == 0
+    assert len(cli.calls) == 20 and envelope(capsys)["data"]["next_cursor"] > cursor  # the next 20, further on
+    assert cli.mod.CAP_ALL == 200  # the 200-request ceiling of --all is exercised on lege-search above (a 1000-row answer parses slowly)
+
+
+def test_dosar_cursor_needs_split_and_a_date_inside_the_window(cli, capsys):
+    for argv in (("--nr", "1/2/2026", "--cursor", "2026-02-01"), ("--from", "2026-01-01", "--to", "2026-03-01", "--split", "--cursor", "2025-12-01"),
+                 ("--from", "2026-01-01", "--to", "2026-03-01", "--split", "--cursor", "2026-03-01")):
+        assert cli("--json", "dosar", *argv) == 2 and cli.calls == [], argv
+        assert envelope(capsys)["error"]["code"] == "usage"
+
+
+def test_dosar_dry_run_counts_without_sending(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "1/2/2026", "--dry-run") == 0
+    assert cli.calls == [] and envelope(capsys)["data"]["estimated_requests"] == 1
+    assert cli("--json", "dosar", "--from", "2026-01-01", "--to", "2026-03-01", "--split", "--dry-run") == 0
+    assert cli.calls == [] and envelope(capsys)["data"]["max_requests"] == 20

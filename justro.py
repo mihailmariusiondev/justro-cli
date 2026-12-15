@@ -36,6 +36,15 @@ class Failure(Exception):
         self.field = field
 
 
+class Budget(Failure):
+    """The run's request budget is spent (rule 16: 20 requests, 200 with --all); callers turn it into a partial result with a cursor."""
+
+
+CAP, CAP_ALL = 20, 200
+BUDGET = {"cap": CAP, "used": 0}
+RESUME = {}  # the cursor of the first window the budget cut off (dosar --split)
+
+
 def show(data):
     for d in data.get("dosare", []):
         print(d["numar"], d["institutie"], d["departament"] or "", (d["data"] or "")[:10], d["categorie"], "|", d["stadiu"], "|", d["obiect"])
@@ -154,6 +163,9 @@ def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
             cool = json.load(open(cooldown))
             if cool["until"] > time.time():
                 raise Failure(f"{host} is cooling down until {cool['until_utc']} ({cool['reason']})", "blocked", 5)
+        if BUDGET["used"] >= BUDGET["cap"]:
+            raise Budget(f"request budget of {BUDGET['cap']} used up", "local", 1, next_step="run again with the cursor of the result, or pass --all (200 requests)")
+        BUDGET["used"] += 1
         clock.seek(0)
         last = float(clock.read() or 0)
         time.sleep(max(0, last + max(delay, 10) - time.time()))
@@ -304,25 +316,36 @@ def dosare(records):
     return res
 
 
+def window(p):
+    """The date pair --split halves: the first one that spans more than one day."""
+    return next(((a, b) for a, b in (("start", "stop"), ("mstart", "mstop")) if p.get(a) and p.get(b) and p[a][:10] < p[b][:10]), None)
+
+
 def search(p, max_age, split, limit=None, *, warnings=None):
-    """CautareDosare, or CautareDosare2 when a modification window is given. The service caps at 1000 rows: --split halves the date window until each part is under it."""
+    """CautareDosare, or CautareDosare2 when a modification window is given. The service caps at 1000 rows: --split halves the date window until each part is under it.
+    When the request budget runs out, the rows read so far are returned and RESUME holds the start of the first window not read."""
     op = "CautareDosare2" if p.get("mstart") or p.get("mstop") else "CautareDosare"
-    records, ts = call(op, p, max_age, warnings=warnings)
+    try:
+        records, ts = call(op, p, max_age, warnings=warnings)
+    except Budget:
+        if window(p):
+            RESUME.setdefault("cursor", p[window(p)[0]][:10])
+        raise
     r = [{**d, "source_url": URL, "source_op": op, "retrieved_utc": ts} for d in dosare(records)]
     capped = len(r) >= 1000
-    if split and capped:
-        for start, stop in (("start", "stop"), ("mstart", "mstop")):
-            if not p.get(start) or not p.get(stop):
-                continue
-            a, b = (datetime.date.fromisoformat(p[k][:10]) for k in (start, stop))
-            if a < b:
-                mid = a + (b - a) // 2
-                left, _, left_capped = search({**p, stop: f"{mid}T23:59:59"}, max_age, split, limit, warnings=warnings)
-                if limit and len(left) >= limit:  # enough rows: skip the remaining SOAP reads
-                    return left, ts, True
-                right, _, right_capped = search({**p, start: f"{mid + datetime.timedelta(days=1)}T00:00:00"}, max_age, split, limit, warnings=warnings)
-                merged = {(d["numar"], d["institutie"], d["departament"]): d for d in left + right}
-                return list(merged.values()), ts, left_capped or right_capped
+    if split and capped and window(p):
+        start, stop = window(p)
+        a, b = (datetime.date.fromisoformat(p[k][:10]) for k in (start, stop))
+        mid = a + (b - a) // 2
+        left, _, left_capped = search({**p, stop: f"{mid}T23:59:59"}, max_age, split, limit, warnings=warnings)
+        if limit and len(left) >= limit:  # enough rows: skip the remaining SOAP reads
+            return left, ts, True
+        try:
+            right, _, right_capped = search({**p, start: f"{mid + datetime.timedelta(days=1)}T00:00:00"}, max_age, split, limit, warnings=warnings)
+        except Budget:
+            return left, ts, True
+        merged = {(d["numar"], d["institutie"], d["departament"]): d for d in left + right}
+        return list(merged.values()), ts, left_capped or right_capped
     return r, ts, capped
 
 
@@ -548,13 +571,15 @@ def run():
     d.add_argument("--modified-to", dest="mstop", help="YYYY-MM-DD, inclusive")
     d.add_argument("--split", action="store_true", help="split bounded registration or modification date windows when capped")
     d.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) dosare (default {LIMIT}, none with --all or --split); with --split, stop splitting once N are in (outcome truncated)")
-    d.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
+    d.add_argument("--all", "--all-pages", action="store_true", help=f"no row cap and a run budget of {CAP_ALL} requests instead of {CAP}")
+    d.add_argument("--cursor", help="with --split: resume at the next_cursor of a cut-off run (YYYY-MM-DD, the start of the first window not read)")
+    d.add_argument("--dry-run", action="store_true", help="send nothing; print the estimated and the maximum request count")
     d.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each dosar (for example numar,institutie,stadiu)")
     s = sub.add_parser("sedinte", parents=[common], help="court sessions of one day: department, panel, hour and the dosare listed (no parties)")
     s.add_argument("day", help="YYYY-MM-DD")
     s.add_argument("--inst", required=True, help=INST_HELP)
     s.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) sessions (default {LIMIT}; outcome truncated)")
-    s.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
+    s.add_argument("--all", "--all-pages", action="store_true", help="no row cap (one request either way)")
     s.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each session")
     n = sub.add_parser("nomenclator", parents=[common], help="valid values of the service's enums, read from the WSDL")
     n.add_argument("kind", nargs="?", choices=ENUMS, default="institutii")
@@ -573,8 +598,10 @@ def run():
     ls.add_argument("--published-to", help="published on or before YYYY-MM-DD")
     ls.add_argument("--in-force-on", help="only acts in force on YYYY-MM-DD")
     ls.add_argument("--issuer", help="issuing body: id or name (`lege-nomenclator issuers`); also lists 'other acts by this issuer'")
-    ls.add_argument("--limit", "--amount", "--count", "--max", type=int, help="keep at most N acts (default 50, 50 per request)")
-    ls.add_argument("--all", "--all-pages", action="store_true", help=f"no row cap (stops after {lege.MAX_PAGES} pages)")
+    ls.add_argument("--limit", "--amount", "--count", "--max", type=int, help="keep at most N acts (default 50; the site returns 10 per request)")
+    ls.add_argument("--all", "--all-pages", action="store_true", help=f"no row cap and a run budget of {CAP_ALL} requests instead of {CAP}")
+    ls.add_argument("--cursor", help="resume at the next_cursor of a cut-off run (the next result page)")
+    ls.add_argument("--dry-run", action="store_true", help="send nothing; print the estimated and the maximum request count")
     ls.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each act (id,label,type,number,date,issuer,published_in,in_force_from,summary,url)")
     lg = sub.add_parser("lege-get", parents=[common], help="one act of legislatie.just.ro: title, issuer, publication, consolidation history and (with --text) its text")
     lg.add_argument("id", help="act id from `lege-search` or a version id from this command")
@@ -605,13 +632,23 @@ def run():
     if limit is None and a.cmd in ("dosar", "sedinte") and not (a.all or getattr(a, "split", False)):
         limit = LIMIT  # bounded by default; --all or --split asks for everything
     warnings = []
+    BUDGET.update(cap=CAP_ALL if getattr(a, "all", False) else CAP, used=0)
+    RESUME.clear()
     if a.cmd.startswith("lege-"):
         lege.J = sys.modules[__name__]
         if a.cmd == "lege-search":
             if limit is None:
                 limit = None if a.all else 50
+            page = 1
+            if a.cursor is not None:
+                if not re.fullmatch(r"[1-9]\d{0,5}", a.cursor):
+                    raise Failure(f"--cursor {a.cursor!r} is not a page number from a previous next_cursor", "usage", 2)
+                page = int(a.cursor)
             filters = {k: getattr(a, k, None) for k in ("title", "text", "type", "number", "issued_from", "issued_to", "published_in", "published_number", "published_from", "published_to", "in_force_on", "issuer")}
-            data = lege.search({**filters, "and": a.and_, "or": a.or_}, None if a.all else limit, age)
+            if a.dry_run:  # an upper bound: the rows wanted at 10 per request, or the whole budget when there is no row cap
+                pages = min(-(-limit // lege.PER_PAGE) if limit else BUDGET["cap"], BUDGET["cap"])
+                out(True, {"dry_run": True, "estimated_requests": pages, "max_requests": BUDGET["cap"], "requests": 0, "next_cursor": None}, json_out=j, outcome="preview")
+            data = lege.search({**filters, "and": a.and_, "or": a.or_}, None if a.all else limit, age, page)
             data["acte"] = project(data["acte"], a.fields)
             out(True, data, json_out=j, outcome="truncated" if data["truncated"] else "ok" if data["acte"] else "empty")
         elif a.cmd == "lege-get":
@@ -650,13 +687,27 @@ def run():
             if start and stop and day(start) > day(stop):
                 raise Failure("the window starts after it ends", "usage", 2)
         p = {"nr": a.nr, "obiect": a.obiect, "parte": a.parte, "start": day(a.start), "stop": day(a.stop, True), "mstart": day(a.mstart), "mstop": day(a.mstop, True)}
-        r, ts, capped = search({**p, "inst": institutions(a.inst)}, age, a.split, limit, warnings=warnings)
+        if a.cursor is not None:
+            if not (a.split and window(p)):
+                raise Failure("--cursor resumes a --split run over a date window (--from/--to or --modified-from/--modified-to)", "usage", 2)
+            key = window(p)[0]
+            first, p[key] = p[key], day(a.cursor)
+            if p[key] < first or window(p) is None:
+                raise Failure(f"--cursor {a.cursor} is outside the window or on its last day", "usage", 2)
+        if a.dry_run:  # one request, or the whole budget while --split halves capped windows
+            out(True, {"dry_run": True, "estimated_requests": BUDGET["cap"] if a.split else 1, "max_requests": BUDGET["cap"], "requests": 0, "next_cursor": None}, json_out=j, outcome="preview")
+        try:
+            r, ts, capped = search({**p, "inst": institutions(a.inst)}, age, a.split, limit, warnings=warnings)
+        except Budget as e:
+            if RESUME:
+                e.next_step = f"run again with --cursor {RESUME['cursor']} (the windows read so far are cached), or pass --all"
+            raise
         if limit and len(r) > limit:
             r, capped = r[:limit], True
         # not_found = a lookup by number matched nothing; empty = a search matched nothing. Neither proves the dosar does not exist (README: sparse before 2018).
         r = project(r, a.fields)
         outcome = "truncated" if capped else "ok" if r else "not_found" if a.nr else "empty"
-        data = {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "dosare": r}
+        data = {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "next_cursor": RESUME.get("cursor"), "requests": BUDGET["used"], "dosare": r}
         if not r:
             data["note"] = "no match in the portal; the portal is sparse before about 2018, so this does not prove there is no dosar"
         out(True, data, json_out=j, outcome=outcome, warnings=warnings)

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Request budget per run (CLI contract rule 16): 20 requests, 200 with `--all`, then stop with `next_cursor` and `truncated`. `dosar --split` returns the start of the first window not read and resumes with `--cursor`; `lege-search` returns the next result page. Both take `--dry-run`, which prints the estimated request count.
+- `lege-search` asks for the site's own 10 acts per page (it used 50 per page above `--limit 10`); `--all` no longer stops at 100 pages but at the request budget.
 - Add the legislation portal (legislatie.just.ro): `lege-search`, `lege-get`, `lege-links`, `lege-nomenclator`, `lege-latest`, with its own cool-down and robots cache. Add `docs/COVERAGE.md`.
 - Use synthetic identifiers in examples and tests. Generate the README command reference from CLI help.
 - The state directory follows `$XDG_DATA_HOME` (same default as before).

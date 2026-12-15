@@ -20,8 +20,7 @@ import requests
 J = None  # the justro module
 BASE = "https://legislatie.just.ro"
 HOST = "legislatie.just.ro"
-PER_PAGE = {10: None, 20: 2, 30: 3, 40: 4, 50: 5}  # rezultatePerPagina codes; 10 is the site default
-MAX_PAGES = 100  # shortcut: --all stops here (5000 rows at 50 per page, 100 paced requests); narrow the filters beyond that
+PER_PAGE = 10  # the site's default result page; the page-size dropdown is never used (rule 16: the traffic of the page as opened)
 LOOKUP_AGE = 7 * 86400
 REL_KINDS = {"suferite": "actiuniSuferite", "induse": "actiuniInduse", "refera": "referaPe", "referit": "referitDe"}
 NOMENCLATORS = {"types": "DocumentType", "publications": "PublishedInName", "issuers": "EmitentAct"}
@@ -227,21 +226,26 @@ def build_query(f, max_age):
     return q
 
 
-def search(f, limit, max_age):
+def search(f, limit, max_age, page=1):
+    """Result pages from `page` on, 10 acts per request, until the rows wanted, the end of the results or the request budget."""
     q = build_query(f, max_age)
-    per = 10 if limit is not None and limit <= 10 else 50
-    rows, total, ts = [], 0, None
-    for page in range(1, MAX_PAGES + 1):
-        query = {**({"page": page} if page > 1 else {}), **q, **({"rezultatePerPagina": PER_PAGE[per]} if PER_PAGE[per] else {})}
-        text, ts, url = fetch("GET", "/Public/RezultateCautare?" + urllib.parse.urlencode(query), max_age=max_age)
+    rows, total, ts, more = [], 0, None, True
+    while more and (limit is None or len(rows) < limit):
+        try:
+            text, ts, url = fetch("GET", "/Public/RezultateCautare?" + urllib.parse.urlencode({**({"page": page} if page > 1 else {}), **q}), max_age=max_age)
+        except J.Budget:
+            if ts is None:
+                raise
+            break
         total, got, more = parse_results(text)
         rows += got
-        if not more or (limit is not None and len(rows) >= limit) or not got:
-            break
-    capped = limit is not None and len(rows) > limit
+        page += 1
+        more = more and bool(got)
+    cut = limit is not None and len(rows) > limit  # a --limit that cuts a page resumes at that page
+    nxt = str(page - 1 if cut else page) if more or cut else None
     rows = rows[:limit] if limit is not None else rows
-    return {"source_url": BASE + "/Public/RezultateCautare", "retrieved_utc": ts, "total": total, "count": len(rows),
-            "truncated": capped or len(rows) < total, "acte": rows}
+    return {"source_url": BASE + "/Public/RezultateCautare", "retrieved_utc": ts, "total": total, "count": len(rows), "next_cursor": nxt,
+            "truncated": nxt is not None, "requests": J.BUDGET["used"], "acte": rows}
 
 
 # ---- one act --------------------------------------------------------------------------------------------------

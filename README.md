@@ -36,7 +36,12 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
 
 - `dosar` returns the court, subject, stage, sessions and appeals for a known
   reference. Closed registration or modification windows can also be used for
-  court-scoped queries. Use `--split` to subdivide a capped window. The output
+  court-scoped queries. Use `--split` to subdivide a capped window; each
+  halving is one more request, so a run stops after 20 requests (200 with
+  `--all`) and returns `next_cursor`, the start date of the first window not
+  read: pass it back as `--cursor` with the same dates to carry on (windows
+  already read come from the cache; a resumed run re-halves from the cursor).
+  `--dry-run` prints the estimated request count and sends nothing. The output
   is bounded: `--limit` (default 200; `--all` or `--split` lift the cap) and
   `--fields numar,stadiu` keeps only those keys of each dosar. A capped
   single-day slice stays marked as truncated. `--number` and `--numar` are
@@ -59,8 +64,11 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
   `--published-in`, `--published-number`, publication dates, `--in-force-on`
   and `--issuer`. Types, publications and issuers are given as ids or names
   (`lege-nomenclator types|publications|issuers` lists them; an ambiguous name
-  exits 2 with the ids). It returns 50 acts per request (`--limit`, `--all`,
-  `--fields`) with `total` and `truncated`. `--issuer` and the publication
+  exits 2 with the ids). It returns the site's own 10 acts per page, one
+  request each (`--limit`, default 50; `--fields`), with `total`, `truncated`
+  and `next_cursor` (the next result page). A run sends at most 20 requests, or
+  200 with `--all`; carry on with `--cursor`. `--dry-run` prints the estimated
+  request count. `--issuer` and the publication
   filters also cover the site's "other acts by this issuer / from this
   publication" lists.
 - `lege-get ID` reads one act: title, issuer, publication, the consolidation
@@ -139,7 +147,8 @@ usage: justro [-h] [--json] [--fresh] [--max-age MAX_AGE]
 ```text
 usage: justro dosar [-h] [--json] [--fresh] [--max-age MAX_AGE] [--nr NR] [--parte PARTE]
        [--obiect OBIECT] [--inst INST] [--from START] [--to STOP] [--modified-from MSTART]
-       [--modified-to MSTOP] [--split] [--limit LIMIT] [--all] [--fields A,B]
+       [--modified-to MSTOP] [--split] [--limit LIMIT] [--all] [--cursor CURSOR] [--dry-run]
+       [--fields A,B]
 ```
 
 **`sedinte`**
@@ -163,7 +172,8 @@ usage: justro lege-search [-h] [--json] [--fresh] [--max-age MAX_AGE] [--title T
        TEXT] [--and TERM] [--or TERM] [--type TYPE] [--number NUMBER] [--issued-from
        ISSUED_FROM] [--issued-to ISSUED_TO] [--published-in PUBLISHED_IN] [--published-number
        PUBLISHED_NUMBER] [--published-from PUBLISHED_FROM] [--published-to PUBLISHED_TO]
-       [--in-force-on IN_FORCE_ON] [--issuer ISSUER] [--limit LIMIT] [--all] [--fields A,B]
+       [--in-force-on IN_FORCE_ON] [--issuer ISSUER] [--limit LIMIT] [--all] [--cursor CURSOR]
+       [--dry-run] [--fields A,B]
 ```
 
 **`lege-get`**
