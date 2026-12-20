@@ -1,0 +1,27 @@
+# Changelog
+
+## Unreleased
+
+- Live requests are refused outside a mise install (`cli-session`'s installed-copy check runs in the pacing step before every request, both hosts). Requires Python 3.11; new dependency `cli-session`.
+
+- `lege-get` follows an act whose body is only a link to the act holding its text (a law that publishes a code, such as Legea 227/2015 and the Codul fiscal): it returned the header alone. The answer is the linked act's, with `followed_from`.
+- Request budget per run (CLI contract rule 16): 20 requests, 200 with `--all`, then stop with `next_cursor` and `truncated`. `dosar --split` returns the start of the first window not read and resumes with `--cursor`; `lege-search` returns the next result page. Both take `--dry-run`, which prints the estimated request count.
+- `lege-search` asks for the site's own 10 acts per page (it used 50 per page above `--limit 10`); `--all` no longer stops at 100 pages but at the request budget.
+- Add the legislation portal (legislatie.just.ro): `lege-search`, `lege-get`, `lege-links`, `lege-nomenclator`, `lege-latest`, with its own cool-down and robots cache. Add `docs/COVERAGE.md`.
+- Use synthetic identifiers in examples and tests. Generate the README command reference from CLI help.
+- The state directory follows `$XDG_DATA_HOME` (same default as before).
+- Close SQLite connections when diagnostics and CLI commands finish.
+
+- Add offline and GET-only live selftests. Use `selftest --live --live-soap` for caller-configured case and agenda SOAP reads.
+- Validate case, agenda and catalogue responses on use, including cache hits. Report required-field drift as exit 4, with the reader and field in selftest rows. Emit warnings for missing, null, empty or malformed optional fields on stderr and in JSON.
+- Space request starts at least ten seconds apart and distinguish robots.txt refusals from rate-limit cooldowns.
+- Breaking change: removed the duplicate `institutii` command. Use `nomenclator institutii`.
+
+## 2.1.0 (2026-11-29)
+
+- `--inst` help states the court enum format with examples; `--obiect`, `--to` and `--modified-to` have help text.
+- Release files: MIT `LICENSE`, `SECURITY.md`, this changelog, and licence in `pyproject.toml`.
+
+## 2
+
+- Read-only client with the JSON envelope (schema 2), documented exit codes, offline `doctor`, cool-down on 403/429/challenges and an offline test suite. Earlier history is in git.
