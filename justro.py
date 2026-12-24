@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@37319a9a7b5d2a4323831fc526bb3875e81804bd"]
+# dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@365f4ac0a2cd0b4c98e7f1dd56e2ba4d01548711"]
 # ///
 """portalquery.just.ro (Portal instantelor) read-only SOAP client: cached, rate-limited, JSON envelope."""
 from contextlib import closing
