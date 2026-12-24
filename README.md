@@ -40,7 +40,8 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
   halving is one more request, so a run stops after 20 requests (200 with
   `--all`) and returns `next_cursor`, the start date of the first window not
   read: pass it back as `--cursor` with the same dates to carry on (windows
-  already read come from the cache; a resumed run re-halves from the cursor).
+  already read come from the cache; a resumed run re-halves from the cursor). It is null when `--limit` cut rows
+  already read: raise the limit.
   `--dry-run` prints the estimated request count and sends nothing. The output
   is bounded: `--limit` (default 200; `--all` or `--split` lift the cap) and
   `--fields numar,stadiu` keeps only those keys of each dosar. A capped

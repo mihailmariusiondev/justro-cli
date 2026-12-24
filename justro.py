@@ -161,6 +161,20 @@ def challenged(r):
             or (r.status_code >= 400 and any(m in head for m in WIDGET_MARKERS)))
 
 
+def whole(r):
+    """A `stream=True` answer with its body read. Cut half-way it is a network error, unless the status, headers or the part that came already say block."""
+    parts = []
+    try:
+        for part in r.iter_content(64):  # small: a cut loses the piece being read
+            parts.append(part)
+    except requests.RequestException:
+        r._content = b"".join(parts)
+        if r.status_code not in (401, 403, 429) and not challenged(r):
+            raise
+    r._content = b"".join(parts)  # where requests keeps it for .content and .text
+    return r
+
+
 def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
     require_installed()  # every request of both hosts is preceded by this call: refuses outside a mise install
     os.makedirs(HOME, exist_ok=True)
@@ -199,7 +213,7 @@ def robots_ok(url, force=False):
         pace()
         try:
             # The official portal serves HTTP and the HTTPS WSDL returns 525.
-            r = requests.get(URL.rsplit("/", 1)[0] + "/robots.txt", timeout=30, headers={"User-Agent": UA}, allow_redirects=False)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
+            r = whole(requests.get(URL.rsplit("/", 1)[0] + "/robots.txt", timeout=30, headers={"User-Agent": UA}, allow_redirects=False, stream=True))  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
         except requests.RequestException as e:
             raise Failure(f"robots.txt unreachable: {e}", "network", 4, True) from e
         if r.status_code in (401, 403, 429) or challenged(r):  # never cache a challenge page as rules
@@ -226,10 +240,10 @@ def call(op, p, max_age=86400, *, warnings=None, attempts=4):
         try:
             if op == "WSDL":
                 # The official portal serves HTTP and the HTTPS WSDL returns 525.
-                x = requests.get(URL + "?WSDL", timeout=60, headers={"User-Agent": UA}, allow_redirects=False)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
+                x = whole(requests.get(URL + "?WSDL", timeout=60, headers={"User-Agent": UA}, allow_redirects=False, stream=True))  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
             else:
                 # The official portal serves HTTP and the HTTPS WSDL returns 525.
-                x = requests.post(URL, data=body(op, p).encode(), timeout=60, headers={"User-Agent": UA, "Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{NS}/{op}"'}, allow_redirects=False)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
+                x = whole(requests.post(URL, data=body(op, p).encode(), timeout=60, headers={"User-Agent": UA, "Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{NS}/{op}"'}, allow_redirects=False, stream=True))  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
         except requests.RequestException as e:
             if a == attempts - 1:
                 raise Failure(str(e), "network", 4, True) from e
@@ -330,13 +344,13 @@ def window(p):
 
 def search(p, max_age, split, limit=None, *, warnings=None):
     """CautareDosare, or CautareDosare2 when a modification window is given. The service caps at 1000 rows: --split halves the date window until each part is under it.
-    When the request budget runs out, the rows read so far are returned and RESUME holds the start of the first window not read."""
+    When the request budget runs out, the rows read so far are returned and RESUME ("key": the date --cursor moves) gets "cursor", the start of the first window not read."""
     op = "CautareDosare2" if p.get("mstart") or p.get("mstop") else "CautareDosare"
     try:
         records, ts = call(op, p, max_age, warnings=warnings)
     except Budget:
-        if window(p):
-            RESUME.setdefault("cursor", p[window(p)[0]][:10])
+        if RESUME:  # one-day windows too, or the next run would skip that day
+            RESUME.setdefault("cursor", p[RESUME["key"]][:10])
         raise
     r = [{**d, "source_url": URL, "source_op": op, "retrieved_utc": ts} for d in dosare(records)]
     capped = len(r) >= 1000
@@ -665,7 +679,7 @@ def run():
     if a.cmd == "nomenclator":
         kind = a.kind
         root, ts = call("WSDL", {}, age)
-        out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL + "?WSDL", "kind": kind, "values": enum_values(root, kind)}, json_out=j)
+        out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL + "?WSDL", "kind": kind, "truncated": False, "next_cursor": None, "values": enum_values(root, kind)}, json_out=j)
     if a.cmd == "dosar":
         if not (a.nr or a.parte or a.obiect or a.start or a.stop or a.mstart or a.mstop):
             raise Failure("give --nr, --parte, --obiect or a date window", "usage", 2)
@@ -673,23 +687,26 @@ def run():
             if start and stop and day(start) > day(stop):
                 raise Failure("the window starts after it ends", "usage", 2)
         p = {"nr": a.nr, "obiect": a.obiect, "parte": a.parte, "start": day(a.start), "stop": day(a.stop, True), "mstart": day(a.mstart), "mstop": day(a.mstop, True)}
+        if a.split and window(p):
+            RESUME["key"] = window(p)[0]
         if a.cursor is not None:
-            if not (a.split and window(p)):
+            if not RESUME:
                 raise Failure("--cursor resumes a --split run over a date window (--from/--to or --modified-from/--modified-to)", "usage", 2)
-            key = window(p)[0]
+            key, end = window(p)
             first, p[key] = p[key], day(a.cursor)
-            if p[key] < first or window(p) is None:
-                raise Failure(f"--cursor {a.cursor} is outside the window or on its last day", "usage", 2)
+            if not first <= p[key] <= p[end]:
+                raise Failure(f"--cursor {a.cursor} is outside the window", "usage", 2)
         if a.dry_run:  # one request, or the whole budget while --split halves capped windows
             out(True, {"dry_run": True, "estimated_requests": BUDGET["cap"] if a.split else 1, "max_requests": BUDGET["cap"], "requests": 0, "next_cursor": None}, json_out=j, outcome="preview")
         try:
             r, ts, capped = search({**p, "inst": institutions(a.inst)}, age, a.split, limit, warnings=warnings)
         except Budget as e:
-            if RESUME:
+            if "cursor" in RESUME:
                 e.next_step = f"run again with --cursor {RESUME['cursor']} (the windows read so far are cached), or pass --all"
             raise
         if limit and len(r) > limit:
             r, capped = r[:limit], True
+            RESUME.pop("cursor", None)  # it would skip the rows cut here
         # not_found = a lookup by number matched nothing; empty = a search matched nothing. Neither proves the dosar does not exist (README: sparse before 2018).
         r = project(r, a.fields)
         outcome = "truncated" if capped else "ok" if r else "not_found" if a.nr else "empty"

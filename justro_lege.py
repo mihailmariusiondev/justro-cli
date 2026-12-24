@@ -69,7 +69,7 @@ def robots_ok(url):
     if not (os.path.exists(f) and time.time() - os.path.getmtime(f) < 86400):
         J.pace(0, cooldown(), HOST)
         try:
-            r = requests.get(f"{BASE}/robots.txt", timeout=30, headers={"User-Agent": J.UA}, allow_redirects=False)
+            r = J.whole(requests.get(f"{BASE}/robots.txt", timeout=30, headers={"User-Agent": J.UA}, allow_redirects=False, stream=True))
         except requests.RequestException as e:
             raise J.Failure(f"robots.txt unreachable: {e}", "network", 4, True) from e
         if r.status_code in (401, 403, 429) or J.challenged(r):
@@ -97,9 +97,9 @@ def fetch(method, path, data=None, *, max_age, attempts=3):
         J.pace(delay, cooldown(), HOST)
         try:
             if method == "POST":
-                x = requests.post(url, data=data, timeout=60, headers={"User-Agent": J.UA}, allow_redirects=False)
+                x = J.whole(requests.post(url, data=data, timeout=60, headers={"User-Agent": J.UA}, allow_redirects=False, stream=True))
             else:
-                x = requests.get(url, timeout=60, headers={"User-Agent": J.UA}, allow_redirects=False)
+                x = J.whole(requests.get(url, timeout=60, headers={"User-Agent": J.UA}, allow_redirects=False, stream=True))
         except requests.RequestException as e:
             if a == attempts - 1:
                 raise J.Failure(str(e), "network", 4, True) from e
@@ -145,7 +145,7 @@ def parse_select(h, select_id):
 def nomenclator(kind, max_age):
     h, ts, url = home(max(max_age, LOOKUP_AGE) if max_age else 0)
     values = parse_select(h, NOMENCLATORS[kind])
-    return {"source_url": url, "retrieved_utc": ts, "kind": kind, "count": len(values), "values": values}
+    return {"source_url": url, "retrieved_utc": ts, "kind": kind, "count": len(values), "truncated": False, "next_cursor": None, "values": values}
 
 
 def contains(site, user):  # the site's names lost their diacritics to '?': a '?' matches any one character
@@ -242,6 +242,8 @@ def search(f, limit, max_age, page=1):
             if page > -(-total // PER_PAGE):
                 raise J.Failure(f"--cursor {page} is past the last result page", "usage", 2, next_step="run again without --cursor")
             raise J.Failure(f"lege: {HOST} says {total} acts match but none could be read on page {page}: the result markup changed", "drift", 4, field="result rows")
+        if got and not more and total > page * PER_PAGE:
+            raise J.Failure(f"lege: {HOST} says {total} acts match but page {page} has no link to the next one: the result markup changed", "drift", 4, field="next page link")
         rows += got
         page += 1
         more = more and bool(got)
@@ -352,7 +354,7 @@ def relations(act_id, kinds, section, max_age):
         text, ts, url = fetch("POST", f"/Public/{REL_KINDS[kind]}", {"contor": act_id}, max_age=max_age)
         rows = parse_relations(text)
         data[kind] = [r for r in rows if section is None or plain(r["section"]) == plain(section)]
-    return {"source_url": BASE + "/Public/", "retrieved_utc": ts, "id": act_id, "counts": {k: len(v) for k, v in data.items()}, **data}
+    return {"source_url": BASE + "/Public/", "retrieved_utc": ts, "id": act_id, "counts": {k: len(v) for k, v in data.items()}, "truncated": False, "next_cursor": None, **data}
 
 
 # ---- home page ------------------------------------------------------------------------------------------------

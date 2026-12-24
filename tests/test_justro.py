@@ -20,6 +20,9 @@ class Resp:
         self.status_code, self.text, self.headers = status, text, headers or {}
         self.content = text.encode()
 
+    def iter_content(self, size):
+        yield self.content
+
 
 @pytest.fixture
 def cli(tmp_path, monkeypatch):
@@ -38,7 +41,10 @@ def cli(tmp_path, monkeypatch):
     def fake(kind):
         def f(url, **kw):
             calls.append((kind, url))
-            return replies[kind].pop(0)
+            reply = replies[kind].pop(0)
+            if not kw.get("stream"):  # requests then reads the body before it returns
+                list(reply.iter_content(1))
+            return reply
         return f
     monkeypatch.setattr(mod.requests, "post", fake("post"))
     monkeypatch.setattr(mod.requests, "get", fake("get"))
@@ -764,7 +770,7 @@ def test_dosar_split_stops_at_20_requests_with_a_window_cursor(cli, capsys, monk
 
 def test_dosar_cursor_needs_split_and_a_date_inside_the_window(cli, capsys):
     for argv in (("--nr", "1/2/2026", "--cursor", "2026-02-01"), ("--from", "2026-01-01", "--to", "2026-03-01", "--split", "--cursor", "2025-12-01"),
-                 ("--from", "2026-01-01", "--to", "2026-03-01", "--split", "--cursor", "2026-03-01")):
+                 ("--from", "2026-01-01", "--to", "2026-03-01", "--split", "--cursor", "2026-03-02")):
         assert cli("--json", "dosar", *argv) == 2 and cli.calls == [], argv
         assert envelope(capsys)["error"]["code"] == "usage"
 
@@ -774,3 +780,102 @@ def test_dosar_dry_run_counts_without_sending(cli, capsys):
     assert cli.calls == [] and envelope(capsys)["data"]["estimated_requests"] == 1
     assert cli("--json", "dosar", "--from", "2026-01-01", "--to", "2026-03-01", "--split", "--dry-run") == 0
     assert cli.calls == [] and envelope(capsys)["data"]["max_requests"] == 20
+
+
+# ---- cut bodies and windows left unread ---------------------------------------------------------------------------
+
+class Cut(Resp):
+    """A body cut half-way: requests raises while reading it, so without stream=True the status is never seen."""
+    def iter_content(self, size):
+        yield self.content
+        raise requests.exceptions.ChunkedEncodingError("cut")
+
+
+CUT_REFUSALS = [Cut(403, "no"), Cut(429, "no"), Cut(200, "", {"cf-mitigated": "challenge"}), Cut(503, "<title>Just a moment")]
+
+
+@pytest.mark.parametrize("reply", CUT_REFUSALS)
+def test_a_refusal_cut_half_way_is_sent_once_and_cools_down(cli, capsys, reply):
+    assert cli("--json", "dosar", "--nr", "1/2/2026", post=[reply] * 4) == 5
+    assert envelope(capsys)["outcome"] == "blocked" and len(cli.calls) == 1 and (cli.home / "cooldown.json").exists()
+    assert lege_run(cli, "--json", "lege-latest", get=[reply] * 3) == 5
+    assert envelope(capsys)["outcome"] == "blocked" and len(cli.calls) == 2 and (cli.home / "cooldown-legislatie.json").exists()
+
+
+@pytest.mark.parametrize("argv,name", [(("dosar", "--nr", "1/2/2026"), ""), (("lege-latest",), "-legislatie")])
+def test_a_robots_refusal_cut_half_way_cools_down(cli, capsys, argv, name):
+    for f in cli.home.glob("robots*.txt"):
+        f.unlink()
+    assert cli("--json", *argv, get=[CUT_REFUSALS[0]]) == 5
+    assert envelope(capsys)["outcome"] == "blocked" and (cli.home / f"cooldown{name}.json").exists()
+
+
+def test_an_ordinary_cut_body_is_still_retried_then_exit_4(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "1/2/2026", post=[Cut(200, "<soap")] * 4) == 4
+    error = envelope(capsys)["error"]
+    assert (error["code"], error["retryable"]) == ("network", True) and len(cli.calls) == 4
+
+
+def test_dosar_split_reads_every_day_when_the_budget_ends_on_a_one_day_window(cli, capsys, monkeypatch):
+    capped_window(cli, monkeypatch)
+    post, days = cli.mod.requests.post, set()
+
+    def record(url, data=None, **kw):
+        start, stop = (re.search(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[1] for t in ("dataStart", "dataStop"))
+        if start == stop:
+            days.add(start)
+        return post(url, data=data, **kw)
+    monkeypatch.setattr(cli.mod.requests, "post", record)
+    monkeypatch.setattr(cli.mod, "CAP", 4)
+    window = ("--json", "dosar", "--from", "2026-01-01", "--to", "2026-01-08", "--split")
+    assert cli(*window) == 0
+    cursor = envelope(capsys)["data"]["next_cursor"]
+    assert cursor == "2026-01-02" and days == {"2026-01-01"}
+    for _ in range(9):
+        if cursor is None:
+            break
+        assert cli(*window, "--cursor", cursor) == 0
+        cursor = envelope(capsys)["data"]["next_cursor"]
+    assert cursor is None and days == {f"2026-01-0{n}" for n in range(1, 9)}
+
+
+def test_dosar_split_cursor_moves_the_first_date_pair_even_inside_the_second(cli, capsys, monkeypatch):
+    def post(url, data=None, **kw):
+        cli.calls.append(("post", url))
+        xml = (FIX / "dosar.xml").read_text()
+        row = re.search(r"<Dosar>.*</Dosar>", xml, re.S)[0]
+        return Resp(text=xml.replace("CautareDosare", "CautareDosare2").replace(row, row * 1000))
+    monkeypatch.setattr(cli.mod.requests, "post", post)
+    monkeypatch.setattr(cli.mod, "CAP", 2)  # the whole window, 5 January, then the budget ends halving its modification dates
+    assert cli("--json", "dosar", "--from", "2026-01-05", "--to", "2026-01-06", "--modified-from", "2026-03-01", "--modified-to", "2026-03-08", "--split") == 1
+    assert "--cursor 2026-01-05" in envelope(capsys)["error"]["next_step"]
+
+
+def test_dosar_split_limit_that_cuts_rows_already_read_gives_no_cursor(cli, capsys, monkeypatch):
+    xml = (FIX / "dosar.xml").read_text()
+    row = re.search(r"<Dosar>.*</Dosar>", xml, re.S)[0]
+
+    def post(url, data=None, **kw):
+        start, stop = (re.search(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[1] for t in ("dataStart", "dataStop"))
+        rows = "".join(row.replace("900001/999/2099", f"{i}{start[-2:]}/999/2099") for i in range(1000 if start < stop else 600))
+        return Resp(text=xml.replace(row, rows))
+    monkeypatch.setattr(cli.mod.requests, "post", post)
+    monkeypatch.setattr(cli.mod, "CAP", 7)  # three windows, days 1 and 2, the 3-4 window, day 3: 1800 rows read, day 4 not
+    assert cli("--json", "dosar", "--from", "2026-01-01", "--to", "2026-01-08", "--split", "--limit", "1500", "--fields", "numar") == 0
+    data = envelope(capsys)["data"]
+    assert (data["count"], data["truncated"], data["next_cursor"]) == (1500, True, None)
+
+
+def test_lege_search_without_a_next_link_but_more_in_the_total_is_drift(cli, capsys):
+    page = lege_text("results_p2.html").replace("3 document(e)", "30 document(e)")
+    assert lege_run(cli, "--json", "lege-search", "--title", "exemplu", get=[page]) == 4
+    error = envelope(capsys)["error"]
+    assert error["code"] == "drift" and "30 acts" in error["message"]
+
+
+def test_catalogues_and_links_carry_the_list_keys(cli, capsys):
+    for argv, reply in ((("lege-nomenclator",), {"get": [lege_text("home.html")]}), (("lege-links", "900001", "--kind", "suferite"), {"post": [lege_text("fisa.json")]}),
+                        (("nomenclator",), {"get": [(FIX / "wsdl.xml").read_text()]})):
+        assert lege_run(cli, "--json", *argv, **reply) == 0
+        data = envelope(capsys)["data"]
+        assert (data["truncated"], data["next_cursor"]) == (False, None), argv

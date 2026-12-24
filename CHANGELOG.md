@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- `sedinte` and `lege-latest` carry `truncated` and `next_cursor` like the other lists.
+- Every list carries `truncated` and `next_cursor` (`sedinte`, `nomenclator`, `lege-latest`, `lege-links` and `lege-nomenclator` did not).
+- `dosar --split` no longer skips days when the request budget ends on a one-day window: `next_cursor` is that day, and `--cursor` takes the last day of the window too. It is `null` when `--limit` cut rows already read.
+- A 403, 429 or challenge whose body is cut half-way starts the cool-down at once (it was retried).
+- `lege-search` whose total needs more pages but whose page has no next link is `drift` (exit 4), not a complete answer.
 - The "Did you mean" of a usage error comes from `cli-session` and only corrects one slip (one letter added, missing or changed, or two neighbours swapped).
 
 - `lege-search` with a total above 0 and no readable row is `drift` (exit 4), not `empty`. A `--limit` that cuts a result page no longer gives a `next_cursor`, which returned the same page for ever.
