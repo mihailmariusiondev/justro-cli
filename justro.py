@@ -1,15 +1,16 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@d180944e083307ae7352545961dbe4c028a04861"]
+# dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@37319a9a7b5d2a4323831fc526bb3875e81804bd"]
 # ///
 """portalquery.just.ro (Portal instantelor) read-only SOAP client: cached, rate-limited, JSON envelope."""
 from contextlib import closing
-import argparse, datetime, difflib, email.utils, fcntl, hashlib, html, json, os, re, shlex, sqlite3, sys, tempfile, time
+import argparse, datetime, difflib, email.utils, fcntl, hashlib, html, json, os, re, sqlite3, sys, tempfile, time
 import urllib.robotparser
 import xml.etree.ElementTree as ET
 import requests
 from cli_session import require_installed
+from cli_session.cli import hint
 
 import justro_lege as lege
 from justro_shape import ENUMS, ENUM_VALIDATOR, NS, OPERATIONS, SOAP, WSDL, XSD, missing_optional, schema_errors, soap_records
@@ -386,29 +387,6 @@ def institutions(value):
 ROOT = []  # the top-level parser, for the hint of a usage error raised by a sub-parser
 
 
-def hint(parser, argv, message):
-    """next_step of an argparse error: the full corrected command when a valid word is close to the bad one, else the --help to run.
-    Same function as cli_session.cli.hint (this CLI does not depend on cli-session). shortcut: reads argparse's private _actions."""
-    sub, path = parser, [parser.prog]
-    for tok in argv:
-        for a in sub._actions:
-            if isinstance(a, argparse._SubParsersAction) and tok in a.choices:
-                sub = a.choices[tok]
-                path.append(tok)
-                break
-    bad = re.match(r"unrecognized arguments: (\S+)", message) or re.search(r"invalid choice: '([^']*)'", message)
-    if bad:
-        word = bad[1].split("=")[0]
-        if word.startswith("-"):
-            pool = [s for a in sub._actions for s in a.option_strings]
-        else:
-            pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
-        close = difflib.get_close_matches(word, pool, 1, 0.6)
-        if close:
-            return "Did you mean `%s`?" % shlex.join([parser.prog] + [close[0] + t[len(word):] if t.split("=")[0] == word else t for t in argv])
-    return f"Run `{' '.join(path)} --help`."
-
-
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **{"allow_abbrev": False, **kwargs})  # an abbreviation must never resolve to another flag
@@ -725,7 +703,7 @@ def run():
     # shortcut: the 1000-row cap is only documented for dosare; no day/court seen reaches it (max 161 sessions, 1130 listed dosare), and a day plus a court cannot be split further
     capped = len(r) >= 1000 or bool(limit and len(r) > limit)
     r = project(r[:limit] if limit else r, a.fields)
-    out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "sedinte": r}, json_out=j, outcome="truncated" if capped else "ok" if r else "empty", warnings=warnings)
+    out(True, {"queried_utc": ts, "retrieved_utc": ts, "source_url": URL, "count": len(r), "truncated": capped, "next_cursor": None, "sedinte": r}, json_out=j, outcome="truncated" if capped else "ok" if r else "empty", warnings=warnings)
 
 
 def main():

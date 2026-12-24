@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `sedinte` and `lege-latest` carry `truncated` and `next_cursor` like the other lists.
+- The "Did you mean" of a usage error comes from `cli-session` and only corrects one slip (one letter added, missing or changed, or two neighbours swapped).
+
 - `lege-search` with a total above 0 and no readable row is `drift` (exit 4), not `empty`. A `--limit` that cuts a result page no longer gives a `next_cursor`, which returned the same page for ever.
 - A cut answer says so. `lege-get --text` over `--max-chars` adds `truncated` and a `note` with the total length and how to get the rest, and prints that note on stderr; text mode ends with a `TRUNCATED` line for cut texts and cut lists.
 

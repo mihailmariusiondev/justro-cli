@@ -185,6 +185,7 @@ def test_sedinte_and_optional_fields(cli, capsys):
     assert cli("--json", *argv, post=[Resp(text=xml)], get=[Resp(text=wsdl)]) == 0
     data = envelope(capsys)["data"]
     assert data["count"] == 1 and data["sedinte"][0]["dosare"][0]["numar"] == "900001/999/2099"
+    assert (data["truncated"], data["next_cursor"]) == (False, None)
     assert cli(*argv) == 0
     assert "900001/999/2099" in capsys.readouterr().out
 

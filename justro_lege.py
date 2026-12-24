@@ -369,4 +369,4 @@ def latest(max_age):
     codes = h[h.find("<h1>Noile Coduri</h1>"):block.start()] if "<h1>Noile Coduri</h1>" in h else ""
     codes_rows = [{"id": (m := re.search(r"/Public/DetaliiDocument/(\d+)$", href)) and m[1], "name": norm(name), "url": urllib.parse.urljoin(BASE, href)}
                   for href, name in re.findall(r'<a [^>]*href="([^"]+)"[^>]*>([^<]*)</a>', codes)]  # also the external English-translation files
-    return {"source_url": url, "retrieved_utc": ts, "count": len(acts), "latest": acts, "codes": codes_rows}
+    return {"source_url": url, "retrieved_utc": ts, "count": len(acts), "truncated": False, "next_cursor": None, "latest": acts, "codes": codes_rows}

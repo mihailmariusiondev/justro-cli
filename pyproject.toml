@@ -10,7 +10,7 @@ license-files = ["LICENSE"]
 description = "Read-only client for the Romanian court portal SOAP service (portalquery.just.ro) and the legislation portal (legislatie.just.ro)."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@d180944e083307ae7352545961dbe4c028a04861"]
+dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@37319a9a7b5d2a4323831fc526bb3875e81804bd"]
 
 [project.scripts]
 justro = "justro:main"
