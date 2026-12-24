@@ -75,8 +75,12 @@ def show(data):
         print(f'{check["command"]:<13} {check["status"]:<5} {check["reason"]}')
     if "exit_codes" in data:  # doctor
         print(json.dumps(data, ensure_ascii=False, indent=1))
-    if data.get("note"):
-        print(data["note"], file=sys.stderr)
+    note = data.get("note")
+    if data.get("truncated"):  # on stdout too: a cut answer must not pass for a whole one behind 2>/dev/null
+        note = note or f"TRUNCATED: only {data['count']} rows shown; " + (f"raise --limit, or continue with --cursor {data['next_cursor']}" if data.get("next_cursor") else "raise --limit or pass --all (1000 or more dosare: --split)")
+        print(note)
+    if note:
+        print(note, file=sys.stderr)
 
 
 NEXT = {"drift": "check the named field against the portal response before trusting this command; report the changed field",
@@ -610,7 +614,7 @@ def run():
     lg.add_argument("--at", help="the consolidated version in force on YYYY-MM-DD (the latest version on or before it)")
     lg.add_argument("--base", action="store_true", help="the base form as published, not the consolidated one")
     lg.add_argument("--text", action="store_true", help="include the act text")
-    lg.add_argument("--max-chars", type=int, default=20000, help="with --text: cut the text at N characters (default 20000, 0 = all)")
+    lg.add_argument("--max-chars", type=int, default=20000, help="with --text: cut the text at N characters (default 20000, 0 = all); a cut answer says TRUNCATED")
     lg.add_argument("--out", help="save the whole text to this new file")
     ll = sub.add_parser("lege-links", parents=[common], help="how acts relate: amended by (suferite), amends (induse), refers to (refera), referred by (referit)")
     ll.add_argument("id", help="act id: the base act id from `lege-search`, or `id_act` from `lege-get` for a consolidated version")
@@ -659,7 +663,9 @@ def run():
             if a.out and (not os.path.isabs(a.out) or os.path.exists(a.out)):
                 raise Failure("--out must be a new absolute path", "usage", 2)
             data = lege.act(a.id, base=a.base, at=a.at, include_text=a.text, max_chars=a.max_chars, out=a.out, max_age=age)
-            out(True, data, json_out=j, outcome="truncated" if data.get("text_truncated") else "ok")
+            if j and data.get("truncated"):  # text mode prints it in show()
+                print(data["note"], file=sys.stderr)
+            out(True, data, json_out=j, outcome="truncated" if data.get("truncated") else "ok")
         elif a.cmd == "lege-links":
             data = lege.relations(a.id, a.kind or list(lege.REL_KINDS), a.section, age)
             out(True, data, json_out=j, outcome="ok" if sum(data["counts"].values()) else "empty")

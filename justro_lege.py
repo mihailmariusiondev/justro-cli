@@ -313,7 +313,10 @@ def act(act_id, *, base, at, include_text, max_chars, out, max_age, follow=True)
         J.save(out, text + "\n")
         data["text_file"] = out
     if include_text:
-        data["text"], data["text_truncated"] = (text[:max_chars], len(text) > max_chars) if max_chars else (text, False)
+        cut = bool(max_chars) and len(text) > max_chars
+        data.update(text=text[:max_chars] if cut else text, text_truncated=cut, truncated=cut)
+        if cut:
+            data["note"] = f"TRUNCATED: the text is cut at {max_chars} of {len(text)} characters; --max-chars 0 returns all of it, --out FILE (absolute path) saves it whole"
     return data
 
 

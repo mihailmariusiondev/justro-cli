@@ -18,7 +18,8 @@ repo, never run from a checkout). Start with `justro doctor --json` and read eac
   names or ids from `justro lege-nomenclator types|publications|issuers`).
   Read it with `justro lege-get ACT_ID --text --json`: `--at YYYY-MM-DD` gives
   the consolidated version in force that day, `--out FILE` saves the whole
-  text; a law that publishes a code is followed to the code itself
+  text. The text is cut at 20,000 characters unless you pass `--max-chars 0`:
+  never search a `truncated` answer as if it were the whole act. A law that publishes a code is followed to the code itself
   (`followed_from` is the id you asked for, `id` the act read).
   `justro lege-links ACT_ID` lists amendments and references, `lege-latest`
   the newest Monitorul Oficial acts. The text is informative; only the printed

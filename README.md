@@ -73,7 +73,9 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
   publication" lists.
 - `lege-get ID` reads one act: title, issuer, publication, the consolidation
   history (`versions`, each with its own id), and with `--text` the text
-  (cut at `--max-chars`, default 20000; `--out FILE` saves all of it).
+  (cut at `--max-chars`, default 20000, and then marked `TRUNCATED` on stdout
+  and stderr, `truncated` and `note` in JSON; `--max-chars 0` returns the whole
+  text, `--out FILE` saves it).
   `--at YYYY-MM-DD` opens the version in force on that day; `--base` the form
   as first published. A law that only links to the act holding its text (a law
   that publishes a code) is followed to that act: the answer is the code's

@@ -615,6 +615,32 @@ def test_lege_get_base_form_url_and_text_cut(cli, capsys):
     assert cli.calls[-1][1].endswith("/DetaliiDocument/900001?isFormaDeBaza=True&rep=True")
 
 
+def test_a_cut_act_text_says_so_and_how_to_get_the_rest(cli, capsys):
+    argv = ("lege-get", "900001", "--text", "--max-chars", "10")
+    assert lege_run(cli, "--json", *argv, get=[lege_text("act.html")]) == 0
+    got = capsys.readouterr()
+    data = json.loads(got.out)["data"]
+    assert data["truncated"] is True and data["text_truncated"] is True
+    assert data["note"].startswith(f"TRUNCATED: the text is cut at 10 of {data['text_chars']} characters") and "--max-chars 0" in data["note"] and "--out" in data["note"]
+    assert data["note"] in got.err  # `--json | jq .data.text | grep` shows it too
+    assert lege_run(cli, *argv) == 0
+    got = capsys.readouterr()
+    assert got.out.splitlines()[-1] == data["note"] and data["note"] in got.err  # on both: a grep or a 2>/dev/null hides one of them
+    assert lege_run(cli, "lege-get", "900001", "--text", "--max-chars", "0") == 0
+    got = capsys.readouterr()
+    assert "TRUNCATED" not in got.out + got.err
+
+
+def test_a_cut_list_says_so_in_text_mode(cli, capsys):
+    assert lege_run(cli, "lege-search", "--title", "exemplu", "--limit", "1", get=[lege_text("results_p1.html")]) == 0
+    got = capsys.readouterr()
+    assert got.out.splitlines()[-1] == "TRUNCATED: only 1 rows shown; raise --limit, or continue with --cursor 1" and "TRUNCATED" in got.err
+    xml = (FIX / "dosar.xml").read_text()
+    one = re.search(r"<Dosar>.*?</Dosar>", xml, re.S)[0]
+    assert cli("dosar", "--parte", "x", "--limit", "1", post=[Resp(text=xml.replace(one, one * 2))]) == 0
+    assert "TRUNCATED: only 1 rows shown; raise --limit or pass --all (1000 or more dosare: --split)" in capsys.readouterr().out
+
+
 def test_lege_links_parses_rows_and_filters_section(cli, capsys):
     assert lege_run(cli, "--json", "lege-links", "900001", "--kind", "suferite", "--kind", "refera", post=[lege_text("fisa.json"), lege_text("fisa_none.json")]) == 0
     data = envelope(capsys)["data"]

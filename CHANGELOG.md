@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A cut answer says so. `lege-get --text` over `--max-chars` adds `truncated` and a `note` with the total length and how to get the rest, and prints that note on stderr; text mode ends with a `TRUNCATED` line for cut texts and cut lists.
+
 - Live requests are refused outside a mise install (`cli-session`'s installed-copy check runs in the pacing step before every request, both hosts). Requires Python 3.11; new dependency `cli-session`.
 
 - `lege-get` follows an act whose body is only a link to the act holding its text (a law that publishes a code, such as Legea 227/2015 and the Codul fiscal): it returned the header alone. The answer is the linked act's, with `followed_from`.
