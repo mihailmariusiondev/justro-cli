@@ -97,6 +97,8 @@ def out(ok, data=None, error=None, code=0, json_out=True, outcome=None, warnings
     if error:  # complete the error object (read-only CLI: nothing is ever written upstream)
         kind = error.get("code", "error")
         error = {"code": kind, "message": error["message"], "retryable": error.get("retryable", False), "write_happened": False, "next_step": error.get("next_step") or NEXT.get(kind, NEXT["error"])}
+    if data and "retrieved_utc" in data:
+        data["cache_hit"] = BUDGET["used"] == 0
     env = {"schema_version": 2, "ok": ok, "outcome": outcome or ("ok" if ok else error["code"]), "exit_code": code, "data": data, "error": error}
     if warnings:
         env["warnings"] = warnings
@@ -107,7 +109,7 @@ def out(ok, data=None, error=None, code=0, json_out=True, outcome=None, warnings
     else:
         if data is not None:
             show(data)
-        print(error["message"], file=sys.stderr)
+        print(error["message"], error["next_step"], sep="\n", file=sys.stderr)
     sys.exit(code)
 
 
@@ -281,6 +283,9 @@ def drift(op, field):
     return Failure(f"{command}: {op}.{field} changed", "drift", 4, field=field)
 
 
+LISTS = ("sedinte", "parti", "caiAtac", "dosare")
+
+
 def parse_response(op, xml, warnings=None):
     try:
         root = ET.fromstring(clean(xml))
@@ -300,7 +305,8 @@ def parse_response(op, xml, warnings=None):
         message = f"{command}: {op}.{field} {reason}"
         if warnings is not None:
             warnings.append(message)
-        print(f"warning: {message}", file=sys.stderr)
+        if "--json" not in sys.argv:  # the envelope has it: a second copy breaks a reader of 2>&1
+            print(f"warning: {message}", file=sys.stderr)
 
     missing = {}  # one warning per field, not per row: a 1000-row answer would print 1000 lines
     for path in missing_optional(result, OPERATIONS[op]):
@@ -309,7 +315,7 @@ def parse_response(op, xml, warnings=None):
     for key, n in missing.items():
         warn(key, f"is optional and missing or empty in {n} row{'s' if n > 1 else ''}")
     for path, optional in list(schema_errors(result, op)):
-        if not optional:
+        if not optional or path[-1] in LISTS:  # dropping a list would read as "no hearings"
             raise drift(op, ".".join(map(str, path)))
         warn(path, "changed")
         parent = result
@@ -354,6 +360,8 @@ def search(p, max_age, split, limit=None, *, warnings=None):
         raise
     r = [{**d, "source_url": URL, "source_op": op, "retrieved_utc": ts} for d in dosare(records)]
     capped = len(r) >= 1000
+    if split and capped and not window(p) and warnings is not None:
+        warnings.append(f"1000 or more dosare{' on ' + p['start'][:10] if p.get('start') else ''}: the service shows no more and a day cannot be split; narrow with --inst, --parte or --obiect")
     if split and capped and window(p):
         start, stop = window(p)
         a, b = (datetime.date.fromisoformat(p[k][:10]) for k in (start, stop))
@@ -652,8 +660,10 @@ def run():
         elif a.cmd == "lege-get":
             if a.max_chars < 0:
                 raise Failure("--max-chars must be >= 0", "usage", 2)
-            if a.out and (not os.path.isabs(a.out) or os.path.exists(a.out)):
-                raise Failure("--out must be a new absolute path", "usage", 2)
+            if a.out:
+                a.out = os.path.abspath(a.out)
+                if os.path.exists(a.out):
+                    raise Failure(f"--out {a.out} already exists; give a new file", "usage", 2)
             data = lege.act(a.id, base=a.base, at=a.at, include_text=a.text, max_chars=a.max_chars, out=a.out, max_age=age)
             if j and data.get("truncated"):  # text mode prints it in show()
                 print(data["note"], file=sys.stderr)

@@ -40,12 +40,14 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
   halving is one more request, so a run stops after 20 requests (200 with
   `--all`) and returns `next_cursor`, the start date of the first window not
   read: pass it back as `--cursor` with the same dates to carry on (windows
-  already read come from the cache; a resumed run re-halves from the cursor). It is null when `--limit` cut rows
+  already read come from the cache; a resumed run re-halves from the cursor, so a day
+  read half-way is read again). Resume without `--fresh`: it would spend the budget on
+  the windows already read. It is null when `--limit` cut rows
   already read: raise the limit.
   `--dry-run` prints the estimated request count and sends nothing. The output
   is bounded: `--limit` (default 200; `--all` or `--split` lift the cap) and
   `--fields numar,stadiu` keeps only those keys of each dosar. A capped
-  single-day slice stays marked as truncated. `--number` and `--numar` are
+  single-day slice stays marked as truncated, with a warning that names the day. `--number` and `--numar` are
   aliases of `--nr`; `--amount`, `--count` and `--max` of `--limit`. A usage
   error names the bad flag and `error.next_step` carries the corrected command.
 - `sedinte` returns a court's daily agenda, including panels, times and
@@ -126,7 +128,8 @@ court and date with a published agenda.
 `--json` emits one schema-version-2 envelope with `ok`, `outcome`,
 `exit_code`, `data` and `error`. Record rows carry `source_url`,
 `source_op` and `retrieved_utc`. Optional field warnings appear in the
-envelope and on stderr. A missing or malformed required field returns
+envelope with `--json`, on stderr without it. `cache_hit` says whether the whole answer came
+from the cache. A list (`parti`, `sedinte`, `caiAtac`, `dosare`) that cannot be read, or a missing or malformed required field returns
 `drift` and names the reader and field.
 
 - 0 — Success, empty result, missing reference or truncated result

@@ -237,7 +237,9 @@ def test_malformed_optional_field_is_warning(cli, capsys):
     env = json.loads(output.out)
     assert env["data"]["dosare"][0]["obiect"] is None
     assert "dosar: CautareDosare.0.obiect changed" in env["warnings"]
-    assert "warning: dosar: CautareDosare.0.obiect changed" in output.err
+    assert output.err == ""  # 2>&1 must stay one JSON object
+    assert cli("dosar", "--nr", "900001/999/2099") == 0
+    assert "warning: dosar: CautareDosare.0.obiect changed" in capsys.readouterr().err
 
 
 def test_wsdl_enum_drift(cli, capsys):
@@ -406,14 +408,39 @@ def test_missing_optional_field_warns_once_per_field(cli, capsys):
     assert len(hits) == 1 and "*.sedinte.*.dataPronuntare" in hits[0] and "rows" in hits[0]
 
 
-def test_wrong_type_optional_array_warns(cli, capsys):
+@pytest.mark.parametrize("tag", ["DosarSedinta", "DosarParte"])
+def test_a_renamed_list_is_drift_not_an_empty_list(cli, capsys, tag):
+    xml = (FIX / "dosar.xml").read_text()
+    assert f"<{tag}>" in xml
+    xml = xml.replace(f"<{tag}>", "<Renamed>").replace(f"</{tag}>", "</Renamed>")
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 4
+    assert envelope(capsys)["error"]["code"] == "drift"
+
+
+def test_cache_hit_and_the_text_next_step(cli, capsys):
+    ask = ("--json", "dosar", "--nr", "900001/999/2099")
+    assert cli(*ask, post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    assert envelope(capsys)["data"]["cache_hit"] is False
+    assert cli(*ask) == 0
+    assert envelope(capsys)["data"]["cache_hit"] is True
+    assert cli("dosar", "--nrr", "900001/999/2099") == 2
+    assert "--nr 900001/999/2099" in capsys.readouterr().err
+
+
+def test_a_full_single_day_says_it_cannot_be_split(cli, capsys):
+    xml = (FIX / "dosar.xml").read_text()
+    row = re.search(r"<Dosar>.*</Dosar>", xml, re.S)[0]
+    assert cli("--json", "dosar", "--from", "2026-01-05", "--to", "2026-01-05", "--split", post=[Resp(text=xml.replace(row, row * 1000))]) == 0
+    env = envelope(capsys)
+    assert env["data"]["truncated"] and any("on 2026-01-05" in w and "--inst" in w for w in env["warnings"])
+
+
+def test_wrong_type_array_is_drift(cli, capsys):
     xml = (FIX / "sedinte.xml").read_text()
     xml = re.sub(r"<dosare>.*?</dosare>", "<dosare><BadShape/></dosare>", xml, flags=re.S)
     assert cli("--json", "sedinte", "2025-03-01", "--inst", "TribunalulBUCURESTI",
-               get=[Resp(text=(FIX / "wsdl.xml").read_text())], post=[Resp(text=xml)]) == 0
-    env = envelope(capsys)
-    assert env["data"]["count"] == 1
-    assert any("CautareSedinte.0.dosare" in warning for warning in env["warnings"])
+               get=[Resp(text=(FIX / "wsdl.xml").read_text())], post=[Resp(text=xml)]) == 4
+    assert "CautareSedinte.0.dosare" in envelope(capsys)["error"]["message"]
 
 
 @pytest.mark.parametrize("sample", range(1, 21))
@@ -623,6 +650,12 @@ def test_lege_get_at_date_opens_the_older_version(cli, capsys, tmp_path):
     assert envelope(capsys)["error"]["code"] == "not_found"
     assert lege_run(cli, "--json", "lege-get", "900001", "--out", str(out)) == 2  # never overwrites
     assert lege_run(cli, "--json", "lege-get", "../x") == 2
+
+
+def test_out_takes_a_relative_path(cli, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert lege_run(cli, "--json", "lege-get", "900001", "--at", "2025-03-01", "--out", "act.txt", get=[lege_text("act.html"), lege_text("act_old.html")]) == 0
+    assert "veche" in (tmp_path / "act.txt").read_text()
 
 
 def test_lege_get_base_form_url_and_text_cut(cli, capsys):

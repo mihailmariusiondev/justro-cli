@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hearings, parties, appeals or listed cases that cannot be read are `drift` (exit 4); the case came back with an empty list and exit 0.
+- `dosar --split` warns when one day alone reaches the 1000 rows of the service, which cannot be split further.
+- Every read says `cache_hit`. With `--json` field warnings go only into the envelope. `lege-get --out` takes a relative path. Usage errors print the next step in text mode too.
+
 - Every list carries `truncated` and `next_cursor` (`sedinte`, `nomenclator`, `lege-latest`, `lege-links` and `lege-nomenclator` did not).
 - `dosar --split` no longer skips days when the request budget ends on a one-day window: `next_cursor` is that day, and `--cursor` takes the last day of the window too. It is `null` when `--limit` cut rows already read.
 - A 403, 429 or challenge whose body is cut half-way starts the cool-down at once (it was retried).
