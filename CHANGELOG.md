@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `lege-search` with a total above 0 and no readable row is `drift` (exit 4), not `empty`. A `--limit` that cuts a result page no longer gives a `next_cursor`, which returned the same page for ever.
 - A cut answer says so. `lege-get --text` over `--max-chars` adds `truncated` and a `note` with the total length and how to get the rest, and prints that note on stderr; text mode ends with a `TRUNCATED` line for cut texts and cut lists.
 
 - Live requests are refused outside a mise install (`cli-session`'s installed-copy check runs in the pacing step before every request, both hosts). Requires Python 3.11; new dependency `cli-session`.

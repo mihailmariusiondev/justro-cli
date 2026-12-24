@@ -238,14 +238,18 @@ def search(f, limit, max_age, page=1):
                 raise
             break
         total, got, more = parse_results(text)
+        if total and not got:
+            if page > -(-total // PER_PAGE):
+                raise J.Failure(f"--cursor {page} is past the last result page", "usage", 2, next_step="run again without --cursor")
+            raise J.Failure(f"lege: {HOST} says {total} acts match but none could be read on page {page}: the result markup changed", "drift", 4, field="result rows")
         rows += got
         page += 1
         more = more and bool(got)
-    cut = limit is not None and len(rows) > limit  # a --limit that cuts a page resumes at that page
-    nxt = str(page - 1 if cut else page) if more or cut else None
+    cut = limit is not None and len(rows) > limit  # no cursor then: this page's own number would return the same rows for ever
+    nxt = str(page) if more and not cut else None
     rows = rows[:limit] if limit is not None else rows
     return {"source_url": BASE + "/Public/RezultateCautare", "retrieved_utc": ts, "total": total, "count": len(rows), "next_cursor": nxt,
-            "truncated": nxt is not None, "requests": J.BUDGET["used"], "acte": rows}
+            "truncated": cut or nxt is not None, "requests": J.BUDGET["used"], "acte": rows}
 
 
 # ---- one act --------------------------------------------------------------------------------------------------

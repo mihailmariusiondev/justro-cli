@@ -66,7 +66,8 @@ The example case reference is invented. Set `HEARING_DAY` to a date in
   (`lege-nomenclator types|publications|issuers` lists them; an ambiguous name
   exits 2 with the ids). It returns the site's own 10 acts per page, one
   request each (`--limit`, default 50; `--fields`), with `total`, `truncated`
-  and `next_cursor` (the next result page). A run sends at most 20 requests, or
+  and `next_cursor` (the next result page; null when `--limit` cut a page: raise
+  it). A run sends at most 20 requests, or
   200 with `--all`; carry on with `--cursor`. `--dry-run` prints the estimated
   request count. `--issuer` and the publication
   filters also cover the site's "other acts by this issuer / from this

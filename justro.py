@@ -77,7 +77,7 @@ def show(data):
         print(json.dumps(data, ensure_ascii=False, indent=1))
     note = data.get("note")
     if data.get("truncated"):  # on stdout too: a cut answer must not pass for a whole one behind 2>/dev/null
-        note = note or f"TRUNCATED: only {data['count']} rows shown; " + (f"raise --limit, or continue with --cursor {data['next_cursor']}" if data.get("next_cursor") else "raise --limit or pass --all (1000 or more dosare: --split)")
+        note = note or f"TRUNCATED: only {data['count']} rows shown; " + (f"raise --limit, or continue with --cursor {data['next_cursor']}" if data.get("next_cursor") else "raise --limit or pass --all" + (" (1000 or more dosare: --split)" if "dosare" in data else ""))
         print(note)
     if note:
         print(note, file=sys.stderr)

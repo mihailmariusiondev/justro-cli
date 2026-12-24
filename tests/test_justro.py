@@ -567,6 +567,16 @@ def test_lege_search_limit_truncates_and_fields(cli, capsys):
     assert "rezultatePerPagina" not in cli.calls[0][1]  # 10 per request is the site default
 
 
+def test_lege_search_with_a_total_and_no_readable_row_is_drift_not_empty(cli, capsys):
+    changed = lege_text("results_p1.html").replace("search_result_item", "result-card")
+    assert lege_run(cli, "--json", "lege-search", "--title", "exemplu", get=[changed]) == 4
+    env = envelope(capsys)
+    assert (env["outcome"], env["error"]["code"]) == ("drift", "drift") and "3 acts" in env["error"]["message"]
+    past = lege_text("results_empty.html").replace("0 document(e)", "3 document(e)")
+    assert lege_run(cli, "--json", "lege-search", "--title", "exemplu", "--cursor", "9", get=[past]) == 2
+    assert "past the last" in envelope(capsys)["error"]["message"]
+
+
 def test_lege_search_empty_and_usage(cli, capsys):
     assert lege_run(cli, "--json", "lege-search", "--title", "nothing", get=[lege_text("results_empty.html")]) == 0
     assert envelope(capsys)["outcome"] == "empty"
@@ -634,7 +644,12 @@ def test_a_cut_act_text_says_so_and_how_to_get_the_rest(cli, capsys):
 def test_a_cut_list_says_so_in_text_mode(cli, capsys):
     assert lege_run(cli, "lege-search", "--title", "exemplu", "--limit", "1", get=[lege_text("results_p1.html")]) == 0
     got = capsys.readouterr()
-    assert got.out.splitlines()[-1] == "TRUNCATED: only 1 rows shown; raise --limit, or continue with --cursor 1" and "TRUNCATED" in got.err
+    assert got.out.splitlines()[-1] == "TRUNCATED: only 1 rows shown; raise --limit or pass --all" and "TRUNCATED" in got.err
+    assert lege_run(cli, "--json", "lege-search", "--title", "exemplu", "--limit", "1") == 0  # cached page
+    data = envelope(capsys)["data"]
+    assert data["truncated"] is True and data["next_cursor"] is None  # the page's own number would return the same row for ever
+    assert lege_run(cli, "lege-search", "--title", "exemplu", "--limit", "2") == 0  # a whole page: the next one is a cursor away
+    assert capsys.readouterr().out.splitlines()[-1] == "TRUNCATED: only 2 rows shown; raise --limit, or continue with --cursor 2"
     xml = (FIX / "dosar.xml").read_text()
     one = re.search(r"<Dosar>.*?</Dosar>", xml, re.S)[0]
     assert cli("dosar", "--parte", "x", "--limit", "1", post=[Resp(text=xml.replace(one, one * 2))]) == 0
