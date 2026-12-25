@@ -4,8 +4,6 @@ Required fields are the core fields observed throughout the training
 captures. Date and document fields with nil occurrences remain optional.
 Capture bodies and their values stay outside the repository.
 """
-from jsonschema import Draft202012Validator
-
 NS = "portalquery.just.ro"
 SOAP = "{http://schemas.xmlsoap.org/soap/envelope/}"
 XSD = "{http://www.w3.org/2001/XMLSchema}"
@@ -39,14 +37,6 @@ TYPES = {
     "SedintaDosar": record("numar data categorieCaz stadiuProcesual",
                            "numar_vechi ora categorieCazNume stadiuProcesualNume"),
 }
-VALIDATORS = {
-    name: Draft202012Validator({"type": "array", "items": {"$ref": f"#/$defs/{name}"}, "$defs": TYPES})
-    for name in OPERATIONS.values()
-}
-ENUM_VALIDATOR = Draft202012Validator({
-    "type": "array", "minItems": 1, "uniqueItems": True,
-    "items": {"type": "string", "minLength": 1},
-})
 
 
 def soap_records(root, op):
@@ -92,14 +82,16 @@ def soap_records(root, op):
     return list(records(result, tag))
 
 
-def schema_errors(records, op):
+def schema_errors(records, name, prefix=()):
     """Yield the JSON path of each mismatch and whether the field is optional."""
-    for error in VALIDATORS[OPERATIONS[op]].iter_errors(records):
-        path = tuple(error.absolute_path)
-        if error.validator == "required":
-            missing = next(key for key in error.validator_value if key not in error.instance)
-            path = (*path, missing)
-        yield path, error.schema.get("x-optional", False) if error.validator != "required" else False
+    for index, row in enumerate(records):
+        yield from (((*prefix, index, field), False) for field in TYPES[name]["required"] if field not in row)
+        for field, spec in TYPES[name]["properties"].items():
+            path, value, kind, optional = (*prefix, index, field), row.get(field), spec["type"], spec.get("x-optional", False)
+            if kind == "array" and isinstance(value, list):
+                yield from schema_errors(value, spec["items"]["$ref"].rsplit("/", 1)[-1], path)
+            elif field in row and not ("null" in kind if value is None else isinstance(value, str) and "string" in kind and (optional or value.strip())):
+                yield path, optional
 
 
 def missing_optional(records, name, prefix=()):

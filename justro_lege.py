@@ -158,7 +158,7 @@ def resolve(kind, value, flag, max_age):
     if value is None or re.fullmatch(r"\d+", value):
         return value
     values = nomenclator(kind, max_age)["values"]
-    exact = [v for v in values if plain(v["name"]) == plain(value)]
+    exact = [v for v in values if len(plain(v["name"])) == len(plain(value)) and contains(v["name"], value)]
     near = exact or [v for v in values if contains(v["name"], value)]
     if len(near) == 1 or (exact and len({v["name"] for v in exact}) == 1):
         return (exact or near)[0]["id"]
@@ -295,6 +295,8 @@ def parse_act(h):
 def act(act_id, *, base, at, include_text, max_chars, out, max_age, follow=True):
     if not re.fullmatch(r"\d{1,9}", act_id):
         raise J.Failure(f"invalid act id {act_id!r}, expected digits (see `justro lege-search`)", "usage", 2)
+    if base and at:
+        raise J.Failure("--base is the text as first published, --at a later consolidated version: give one of them", "usage", 2)
     path = f"/Public/DetaliiDocument/{act_id}" + ("?isFormaDeBaza=True&rep=True" if base else "")
     h, ts, url = fetch("GET", path, max_age=max_age)
     meta, text = parse_act(h)

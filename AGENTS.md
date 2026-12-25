@@ -11,7 +11,7 @@ Skill: `skill/SKILL.md`
 | Build | `uv build` |
 
 ## Runtime
-- `uv`, Python >=3.11; dependencies `requests`, `jsonschema`, `cli-session` (only its installed-copy check: live requests are refused outside a mise install). `justro` is a symlink to `justro.py`; `justro_lege.py` holds the legislation-portal readers (it borrows pacing, cool-down and cache from `justro.py`).
+- `uv`, Python >=3.11; dependencies `requests`, `cli-session` (only its installed-copy check: live requests are refused outside a mise install). `justro` is a symlink to `justro.py`; `justro_lege.py` holds the legislation-portal readers (it borrows pacing, cool-down and cache from `justro.py`).
 
 ## Gotchas
 - Tests run with sockets disabled (`--disable-socket`) on invented fixtures in `tests/fixtures/`.

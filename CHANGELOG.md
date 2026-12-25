@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A catalogue name typed in full matches its own entry when the portal lost its diacritics to `?` (it was refused as ambiguous).
+- `lege-get` refuses `--base` together with `--at` (exit 2): it could return the base text labelled with a later version's date.
+- `--fields` works without `--json`: one line per row, the values in the order asked for (it ended in a `KeyError`).
+- A block that says `Retry-After: 0` (or a date already past) still starts a cool-down of one minute at least (it was none).
 - Hearings, parties, appeals or listed cases that cannot be read are `drift` (exit 4); the case came back with an empty list and exit 0.
 - `dosar --split` warns when one day alone reaches the 1000 rows of the service, which cannot be split further.
 - Every read says `cache_hit`. With `--json` field warnings go only into the envelope. `lege-get --out` takes a relative path. Usage errors print the next step in text mode too.

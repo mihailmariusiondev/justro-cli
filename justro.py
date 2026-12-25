@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests==2.34.2", "jsonschema==4.26.0", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@365f4ac0a2cd0b4c98e7f1dd56e2ba4d01548711"]
+# dependencies = ["requests==2.34.2", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@d5cc82c902300fa55abe18c05dacdce4bce75d2e"]
 # ///
 """portalquery.just.ro (Portal instantelor) read-only SOAP client: cached, rate-limited, JSON envelope."""
 from contextlib import closing
@@ -13,7 +13,7 @@ from cli_session import require_installed
 from cli_session.cli import hint
 
 import justro_lege as lege
-from justro_shape import ENUMS, ENUM_VALIDATOR, NS, OPERATIONS, SOAP, WSDL, XSD, missing_optional, schema_errors, soap_records
+from justro_shape import ENUMS, NS, OPERATIONS, SOAP, WSDL, XSD, missing_optional, schema_errors, soap_records
 
 URL = "http://portalquery.just.ro/query.asmx"
 HOME = os.environ.get("JUSTRO_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "justro-cli")
@@ -48,6 +48,11 @@ RESUME = {}  # the cursor of the first window the budget cut off (dosar --split)
 
 
 def show(data):
+    kind = next((k for k in ("dosare", "sedinte", "acte") if k in data), None)
+    if kind and any(arg.split("=")[0] == "--fields" for arg in sys.argv):  # only the keys asked for: the layouts below need them all
+        for row in data[kind]:
+            print(" | ".join(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in row.values()))
+        data = {**data, kind: []}
     for d in data.get("dosare", []):
         print(d["numar"], d["institutie"], d["departament"] or "", (d["data"] or "")[:10], d["categorie"], "|", d["stadiu"], "|", d["obiect"])
         print("   parti:", "; ".join(f'{p["nume"]} ({p["calitate"]})' for p in d["parti"]))
@@ -146,7 +151,7 @@ def retry_after(headers, default):
 
 def blocked(message, headers=None, default=6 * 3600, cooldown=COOLDOWN):
     """Terminal refusal: write the cool-down every later run honours, then halt (exit 5)."""
-    until = time.time() + retry_after(headers or {}, default)
+    until = time.time() + max(60, retry_after(headers or {}, default))
     os.makedirs(HOME, exist_ok=True)
     save(cooldown, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}))
     return Failure(f"{message}; cool-down until {stamp(until)}", "blocked", 5)
@@ -314,7 +319,7 @@ def parse_response(op, xml, warnings=None):
         missing[key] = missing.get(key, 0) + 1
     for key, n in missing.items():
         warn(key, f"is optional and missing or empty in {n} row{'s' if n > 1 else ''}")
-    for path, optional in list(schema_errors(result, op)):
+    for path, optional in list(schema_errors(result, OPERATIONS[op])):
         if not optional or path[-1] in LISTS:  # dropping a list would read as "no hearings"
             raise drift(op, ".".join(map(str, path)))
         warn(path, "changed")
@@ -328,7 +333,7 @@ def parse_response(op, xml, warnings=None):
 def enum_values(root, kind):
     path = f'.//{XSD}simpleType[@name="{ENUMS[kind]}"]/{XSD}restriction/{XSD}enumeration'
     values = [node.get("value") for node in root.findall(path)]
-    if not ENUM_VALIDATOR.is_valid(values):
+    if not values or not all(values) or len(set(values)) < len(values):
         raise drift("WSDL", f"{ENUMS[kind]}.enumeration.value")
     return values
 

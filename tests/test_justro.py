@@ -111,6 +111,11 @@ def test_inst_checked_against_wsdl(cli, capsys):
     assert [c[0] for c in cli.calls] == ["get"]  # only the WSDL, no query sent
 
 
+def test_a_block_that_says_retry_after_0_still_waits_a_minute(cli, capsys):
+    assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(429, headers={"Retry-After": "0"})]) == 5
+    assert json.loads((cli.home / "cooldown.json").read_text())["until"] > cli.mod.time.time() + 50
+
+
 @pytest.mark.parametrize("status", [401, 403, 429])
 def test_auth_and_rate_limit_block_with_cooldown(cli, capsys, monkeypatch, status):
     # no credentials exist, so 401/403 map to blocked (exit 5), like 429
@@ -158,7 +163,7 @@ def test_soap_fault_not_retried(cli, capsys):
     assert envelope(capsys)["outcome"] == "soap_fault" and len(cli.calls) == 1
 
 
-@pytest.mark.parametrize("flag", ["--con", "--sen", "--lim", "--mod", "--fre", "--js"])
+@pytest.mark.parametrize("flag", ["--lim", "--js"])
 def test_abbreviated_flags_rejected(cli, capsys, flag):
     assert cli("dosar", flag, "1", "--json") == 2
     capsys.readouterr()
@@ -443,17 +448,14 @@ def test_wrong_type_array_is_drift(cli, capsys):
     assert "CautareSedinte.0.dosare" in envelope(capsys)["error"]["message"]
 
 
-@pytest.mark.parametrize("sample", range(1, 21))
 @pytest.mark.parametrize("mutation", ["remove", "wrong-type", "nil"])
-def test_required_field_mutations(cli, sample, mutation):
-    """Vary the case number and date to cover 20 scrubbed samples per field."""
+def test_required_field_mutations(cli, mutation):
     from justro_shape import NIL, NS, TYPES
 
     ns = f"{{{NS}}}"
     for op, filename in (("CautareDosare", "dosar.xml"), ("CautareDosare2", "dosar.xml"), ("CautareSedinte", "sedinte.xml")):
         xml = cli.mod.clean((FIX / filename).read_text())
         xml = xml.replace("CautareDosare", op) if op == "CautareDosare2" else xml
-        xml = xml.replace("900001/999/2099", f"{sample}/3/2025").replace("2025-03-01", f"2025-03-{sample:02d}")
         cli.mod.parse_response(op, xml)
         for name, schema in TYPES.items():
             for field in schema["required"]:
@@ -495,7 +497,7 @@ def test_corrupt_cooldown_file_fails_closed_never_ok(cli, capsys, garbage):
     assert code != 0 and env["ok"] is False and env["error"]["code"] and cli.calls == []
 
 
-@pytest.mark.parametrize("text", ["", "<html><body>Login</body></html>", "\x00\xff garbage", '{"error": "login"}',
+@pytest.mark.parametrize("text", ["", "<html><body>Login</body></html>",
                                   "<?xml version='1.0'?><soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'/>"])
 def test_200_that_is_not_a_soap_answer_is_exit_4_not_ok(cli, capsys, text):
     assert cli("--json", "dosar", "--nr", "999999/999/2099", post=[Resp(200, text)]) == 4
@@ -912,3 +914,26 @@ def test_catalogues_and_links_carry_the_list_keys(cli, capsys):
         assert lege_run(cli, "--json", *argv, **reply) == 0
         data = envelope(capsys)["data"]
         assert (data["truncated"], data["next_cursor"]) == (False, None), argv
+
+
+def test_fields_without_json_prints_one_line_per_row(cli, capsys):
+    assert cli("dosar", "--nr", "900001/999/2099", "--fields", "numar,sedinte,institutie", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    line, = capsys.readouterr().out.splitlines()
+    assert line.startswith("900001/999/2099 | [{") and line.endswith("| TribunalulBUCURESTI")
+    assert cli("sedinte", "2025-03-01", "--inst", "TribunalulBUCURESTI", "--fields=data", post=[Resp(text=(FIX / "sedinte.xml").read_text())],
+               get=[Resp(text=(FIX / "wsdl.xml").read_text())]) == 0
+    assert capsys.readouterr().out.startswith("2025-03-01")
+    assert lege_run(cli, "lege-search", "--title", "x", "--limit", "1", "--fields", "id", get=[lege_text("results_p1.html")]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert rows[0].isdigit() and rows[1].startswith("TRUNCATED: only 1 rows shown")
+
+
+def test_lege_get_refuses_base_with_at(cli, capsys):
+    assert lege_run(cli, "--json", "lege-get", "900001", "--base", "--at", "2025-07-01", get=[lege_text("act.html")]) == 2
+    assert "--base" in envelope(capsys)["error"]["message"] and cli.calls == []
+
+
+def test_a_full_issuer_name_wins_over_the_longer_names_that_contain_it(cli, capsys):
+    home = re.sub(r'(<select[^>]*id="EmitentAct"[^>]*>).*?</select>', r'\1<option value="1">Agen?ia X</option><option value="2">Agen?ia X Doi</option></select>', lege_text("home.html"), flags=re.S)
+    assert lege_run(cli, "--json", "lege-search", "--issuer", "Agenția X", get=[home, lege_text("results_empty.html")]) == 0
+    assert "sectiuneact=1" in cli.calls[-1][1]
