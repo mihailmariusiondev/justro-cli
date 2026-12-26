@@ -157,6 +157,20 @@ def blocked(message, headers=None, default=6 * 3600, cooldown=COOLDOWN):
     return Failure(f"{message}; cool-down until {stamp(until)}", "blocked", 5)
 
 
+def cooling(path):
+    """The cool-down file, or None. One that cannot be read counts as active: it was a block, only its end is lost."""
+    try:
+        with open(path) as f:
+            c = json.load(f)
+        if not 0 < c["until"] < float("inf"):  # NaN too: it would compare as ended
+            raise ValueError
+        return {**c, "until_utc": c["until_utc"], "reason": c["reason"], "active": c["until"] > time.time()}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"until": None, "until_utc": None, "reason": "the cool-down file cannot be read", "active": True}
+
+
 CHALLENGE_MARKERS = (b"_cf_chl_opt", b"<title>Just a moment", b"captcha-delivery.com")  # only on a challenge page
 WIDGET_MARKERS = (b"/cdn-cgi/challenge-platform/", b"g-recaptcha", b"h-captcha")  # also on normal pages (Cloudflare's JS script, contact forms): count only with an error status
 
@@ -187,10 +201,11 @@ def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
     os.makedirs(HOME, exist_ok=True)
     with open(f"{HOME}/request-clock", "a+") as clock:  # one clock for both hosts: never two requests within ten seconds
         fcntl.flock(clock, fcntl.LOCK_EX)  # the clock lock also guards the cool-down check across processes
-        if os.path.exists(cooldown):
-            cool = json.load(open(cooldown))
-            if cool["until"] > time.time():
-                raise Failure(f"{host} is cooling down until {cool['until_utc']} ({cool['reason']})", "blocked", 5)
+        cool = cooling(cooldown)
+        if cool and cool["active"]:
+            if cool["until_utc"] is None:  # start a new one, so that it ends by itself
+                raise blocked(f"{host}: {cool['reason']}", cooldown=cooldown)
+            raise Failure(f"{host} is cooling down until {cool['until_utc']} ({cool['reason']})", "blocked", 5)
         if BUDGET["used"] >= BUDGET["cap"]:
             raise Budget(f"request budget of {BUDGET['cap']} used up", "local", 1, next_step="run again with the cursor of the result, or pass --all (200 requests)")
         BUDGET["used"] += 1
@@ -466,9 +481,9 @@ def doctor(live):
                       "raw_files": len(raw), "raw_bytes": sum(os.path.getsize(f) for f in raw if os.path.exists(f)), "default_max_age_s": 86400},
             "robots": {**info(robots), "policy": policy, "note": "written on the first live request; a cache hit never reads it"},
             "request_clock": {**info(clock), "last_request_utc": stamp(last) if last else None, "seconds_since": round(time.time() - last) if last else None},
-            "cooldown": next(({**c, "active": c["until"] > time.time()} for c in [json.load(open(COOLDOWN))]), None) if os.path.exists(COOLDOWN) else None,
+            "cooldown": cooling(COOLDOWN),
             "legislatie": {"service": lege.BASE, "robots": info(f"{HOME}/robots-legislatie.txt"),
-                           "cooldown": next(({**c, "active": c["until"] > time.time()} for c in [json.load(open(f"{HOME}/cooldown-legislatie.json"))]), None) if os.path.exists(f"{HOME}/cooldown-legislatie.json") else None},
+                           "cooldown": cooling(f"{HOME}/cooldown-legislatie.json")},
             "exit_codes": EXIT_CODES}
 
 

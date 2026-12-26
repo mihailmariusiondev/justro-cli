@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A damaged cool-down file counts as a block (exit 5, with a new cool-down of six hours), and `doctor` reports it; both ended in exit 1 and an end time of `NaN` read as no block.
 - A catalogue name typed in full matches its own entry when the portal lost its diacritics to `?` (it was refused as ambiguous).
 - `lege-get` refuses `--base` together with `--at` (exit 2): it could return the base text labelled with a later version's date.
 - `--fields` works without `--json`: one line per row, the values in the order asked for (it ended in a `KeyError`).

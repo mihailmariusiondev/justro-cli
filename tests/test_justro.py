@@ -134,6 +134,18 @@ def test_auth_and_rate_limit_block_with_cooldown(cli, capsys, monkeypatch, statu
     assert envelope(capsys)["outcome"] == "not_found" and len(cli.calls) == 1
 
 
+@pytest.mark.parametrize("damage", ["", '{"until": 1', "[]", '{"until": "soon", "until_utc": "x", "reason": "x"}', '{"until": NaN, "until_utc": "x", "reason": "x"}'])
+@pytest.mark.parametrize("name,argv", [("cooldown.json", ("dosar", "--nr", "1/2/2026")), ("cooldown-legislatie.json", ("lege-latest",))])
+def test_an_unreadable_cooldown_file_counts_as_a_block(cli, capsys, name, argv, damage):
+    (cli.home / name).write_text(damage)
+    assert cli("doctor", "--json") == 0
+    data = envelope(capsys)["data"]
+    assert (data if name == "cooldown.json" else data["legislatie"])["cooldown"]["active"]
+    assert cli("--json", *argv) == 5 and cli.calls == []
+    assert envelope(capsys)["outcome"] == "blocked"
+    assert json.loads((cli.home / name).read_text())["until"] > cli.mod.time.time() + 3600  # it ends by itself
+
+
 CHALLENGE = '<!doctype html><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/x"></script>'
 
 
