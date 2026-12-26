@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A damaged request clock (empty, not a number, `NaN`, infinite or in the future) counts as a request just now: the run waits its normal pause and writes a good one, and `doctor` works (both ended in an error).
+- A cool-down file whose `until` is 0 has ended (it counted as a block).
 - A damaged cool-down file counts as a block (exit 5, with a new cool-down of six hours), and `doctor` reports it; both ended in exit 1 and an end time of `NaN` read as no block.
 - A catalogue name typed in full matches its own entry when the portal lost its diacritics to `?` (it was refused as ambiguous).
 - `lege-get` refuses `--base` together with `--at` (exit 2): it could return the base text labelled with a later version's date.

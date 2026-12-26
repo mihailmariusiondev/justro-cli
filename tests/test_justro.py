@@ -146,6 +146,30 @@ def test_an_unreadable_cooldown_file_counts_as_a_block(cli, capsys, name, argv, 
     assert json.loads((cli.home / name).read_text())["until"] > cli.mod.time.time() + 3600  # it ends by itself
 
 
+@pytest.mark.parametrize("damage", [b"", b"junk", b"\xff", b"NaN", b"inf", b"1e300"])
+def test_a_damaged_clock_counts_as_a_request_just_now(cli, capsys, monkeypatch, damage):
+    clock, waits = cli.home / "request-clock", []
+    monkeypatch.setattr(cli.mod.time, "sleep", waits.append)
+    clock.write_bytes(damage)
+    assert cli("--json", "doctor") == 0
+    assert envelope(capsys)["data"]["request_clock"]["seconds_since"] == 0
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    assert waits == [pytest.approx(10, abs=1)] and float(clock.read_text()) <= cli.mod.time.time()
+
+
+def test_the_first_run_does_not_wait(cli, monkeypatch):
+    waits = []
+    monkeypatch.setattr(cli.mod.time, "sleep", waits.append)
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    assert waits == [0]
+
+
+def test_a_cooldown_with_an_end_of_zero_has_ended(cli, capsys):
+    (cli.home / "cooldown.json").write_text('{"until": 0, "until_utc": "x", "reason": "x"}')
+    assert cli("--json", "doctor") == 0
+    assert envelope(capsys)["data"]["cooldown"]["active"] is False
+
+
 CHALLENGE = '<!doctype html><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/x"></script>'
 
 

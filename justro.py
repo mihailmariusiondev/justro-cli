@@ -158,7 +158,7 @@ def cooling(path):
     try:
         with open(path) as f:
             c = json.load(f)
-        if not 0 < c["until"] < float("inf"):  # NaN too: it would compare as ended
+        if not 0 <= c["until"] < float("inf"):  # NaN too: it would compare as ended
             raise ValueError
         return {**c, "until_utc": c["until_utc"], "reason": c["reason"], "active": c["until"] > time.time()}
     except FileNotFoundError:
@@ -192,9 +192,22 @@ def whole(r):
     return r
 
 
+def last_request(path):
+    """Time of the last request, 0 when there was none. A damaged clock counts as just now: the run waits its pause and the next write repairs it."""
+    try:
+        with open(path) as f:
+            last = float(f.read())
+        return last if 0 <= last <= time.time() else time.time()  # NaN, infinite or a date still to come
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return time.time()
+
+
 def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
     require_installed()  # every request of both hosts is preceded by this call: refuses outside a mise install
     os.makedirs(HOME, exist_ok=True)
+    first = not os.path.exists(f"{HOME}/request-clock")
     with open(f"{HOME}/request-clock", "a+") as clock:  # one clock for both hosts: never two requests within ten seconds
         fcntl.flock(clock, fcntl.LOCK_EX)  # the clock lock also guards the cool-down check across processes
         cool = cooling(cooldown)
@@ -205,8 +218,7 @@ def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
         if BUDGET["used"] >= BUDGET["cap"]:
             raise Budget(f"request budget of {BUDGET['cap']} used up", "local", 1, next_step="run again with the cursor of the result, or pass --all (200 requests)")
         BUDGET["used"] += 1
-        clock.seek(0)
-        last = float(clock.read() or 0)
+        last = 0 if first and not os.path.getsize(clock.name) else last_request(clock.name)  # opening it made an empty one
         time.sleep(max(0, last + max(delay, 10) - time.time()))
         clock.seek(0)
         clock.truncate()
@@ -469,7 +481,7 @@ def doctor(live):
         rp.parse(open(robots, encoding="utf-8").read().splitlines())
         policy = {"fresh": time.time() - os.path.getmtime(robots) < 86400, "allows_service": rp.can_fetch(UA, URL), "crawl_delay": rp.crawl_delay(UA)}
     clock = f"{HOME}/request-clock"
-    last = float(open(clock).read() or 0) if os.path.exists(clock) else None
+    last = last_request(clock)
     return {"version": VERSION, "python": sys.version.split()[0], "requests": requests.__version__, "service": URL, "live_check": live,
             "home": HOME, "home_env": "JUSTRO_HOME" in os.environ,
             "config_names": ["JUSTRO_HOME"], "auth_source": "none", "secret_names": [], "credentials": "none: anonymous SOAP and web pages, no login, token or cookie",
