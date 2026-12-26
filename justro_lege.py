@@ -130,11 +130,6 @@ def drift(field):
 
 # ---- catalogues -----------------------------------------------------------------------------------------------
 
-def home(max_age):
-    text, ts, url = fetch("GET", "/", max_age=max_age)
-    return text, ts, url
-
-
 def parse_select(h, select_id):
     m = re.search(rf'<select[^>]*id="{select_id}".*?</select>', h, re.S)
     if not m:
@@ -143,7 +138,7 @@ def parse_select(h, select_id):
 
 
 def nomenclator(kind, max_age):
-    h, ts, url = home(max(max_age, LOOKUP_AGE) if max_age else 0)
+    h, ts, url = fetch("GET", "/", max_age=max(max_age, LOOKUP_AGE) if max_age else 0)
     values = parse_select(h, NOMENCLATORS[kind])
     return {"source_url": url, "retrieved_utc": ts, "kind": kind, "count": len(values), "truncated": False, "next_cursor": None, "values": values}
 
@@ -362,7 +357,7 @@ def relations(act_id, kinds, section, max_age):
 # ---- home page ------------------------------------------------------------------------------------------------
 
 def latest(max_age):
-    h, ts, url = home(max_age)
+    h, ts, url = fetch("GET", "/", max_age=max_age)
     block = re.search(r"Ultimele acte publicate.*?</fieldset>", h, re.S | re.I)
     if not block:
         raise drift("latest acts list")

@@ -118,13 +118,9 @@ def out(ok, data=None, error=None, code=0, json_out=True, outcome=None, warnings
     sys.exit(code)
 
 
-def esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 def body(op, p):
     def t(n, v, nil=False):
-        return f'<{n} xsi:nil="true"/>' if v is None and nil else ("" if v is None else f"<{n}>{esc(v)}</{n}>")
+        return f'<{n} xsi:nil="true"/>' if v is None and nil else ("" if v is None else f"<{n}>{html.escape(v, quote=False)}</{n}>")
     if op.startswith("CautareDosare"):
         b = t("numarDosar", p.get("nr")) + t("obiectDosar", p.get("obiect")) + t("numeParte", p.get("parte")) + t("institutie", p.get("inst"), 1) + t("dataStart", p.get("start"), 1) + t("dataStop", p.get("stop"), 1)
         if op == "CautareDosare2":

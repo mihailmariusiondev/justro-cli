@@ -177,8 +177,8 @@ def test_soap_fault_not_retried(cli, capsys):
 
 @pytest.mark.parametrize("flag", ["--lim", "--js"])
 def test_abbreviated_flags_rejected(cli, capsys, flag):
-    assert cli("dosar", flag, "1", "--json") == 2
-    capsys.readouterr()
+    assert cli("dosar", "--nr", "1/2/2026", flag, *["1"] * (flag == "--lim"), "--json", "--dry-run") == 2
+    assert flag in envelope(capsys)["error"]["message"]
 
 
 def test_doctor_offline(cli, capsys):
@@ -416,7 +416,6 @@ def test_optional_variants_warn_and_keep_case(cli, capsys, replacement):
 def test_missing_optional_field_warns_once_per_field(cli, capsys):
     xml = (FIX / "dosar.xml").read_text()
     xml = re.sub(r"<dataPronuntare>[^<]+</dataPronuntare>", "", xml)
-    xml = xml.replace("<Dosar>", "<Dosar>", 1)
     dosar = re.search(r"<Dosar>.*?</Dosar>", xml, re.S).group(0)
     xml = xml.replace(dosar, dosar * 3, 1)
     assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 0
@@ -812,7 +811,6 @@ def test_dosar_split_stops_at_20_requests_with_a_window_cursor(cli, capsys, monk
     cli.calls.clear()
     assert cli("--json", "dosar", "--from", "2026-01-01", "--to", "2026-12-31", "--split", "--cursor", cursor) == 0
     assert len(cli.calls) == 20 and envelope(capsys)["data"]["next_cursor"] > cursor  # the next 20, further on
-    assert cli.mod.CAP_ALL == 200  # the 200-request ceiling of --all is exercised on lege-search above (a 1000-row answer parses slowly)
 
 
 def test_dosar_cursor_needs_split_and_a_date_inside_the_window(cli, capsys):
