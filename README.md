@@ -143,8 +143,6 @@ from the cache. A list (`parti`, `sedinte`, `caiAtac`, `dosare`) that cannot be 
 
 Run `justro COMMAND --help` for flag descriptions.
 
-<!-- cli-help:start -->
-
 ```text
 usage: justro [-h] [--json] [--fresh] [--max-age MAX_AGE]
        {dosar,sedinte,nomenclator,lege-search,lege-get,lege-links,lege-nomenclator,lege-latest,doctor,selftest}
@@ -224,19 +222,14 @@ usage: justro doctor [-h] [--json] [--fresh] [--max-age MAX_AGE] [--live]
 usage: justro selftest [-h] [--json] [--fresh] [--max-age MAX_AGE] [--live] [--live-soap]
 ```
 
-<!-- cli-help:end -->
-
 ## Development
 
 ```sh
 uv sync --locked
 uv run --locked pytest
-uv run --locked python scripts/command-inventory.py --check
 ```
 
-Update the command reference with
-`uv run --locked python scripts/command-inventory.py`. The tests disable
-sockets and use invented records.
+The tests disable sockets and use invented records.
 
 See the [changelog](CHANGELOG.md), [MIT license](LICENSE) and
 [security reporting instructions](SECURITY.md).
