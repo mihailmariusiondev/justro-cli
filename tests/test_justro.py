@@ -57,7 +57,7 @@ def cli(tmp_path, monkeypatch):
         assert not mod._db
         return e.value.code
 
-    run.calls, run.mod, run.home = calls, mod, tmp_path
+    run.__dict__.update(calls=calls, mod=mod, home=tmp_path)
     return run
 
 
@@ -215,7 +215,7 @@ def test_doctor_offline(cli, capsys):
 
 def test_no_write_verbs(cli, capsys):
     help_text = subprocess.run([sys.executable, str(ROOT / "justro.py"), "--help"], capture_output=True, text=True).stdout
-    commands = set(re.search(r"\{([^}]+)\}", help_text).group(1).split(","))
+    commands = set(re.findall(r"\{([^}]+)\}", help_text)[0].split(","))
     assert commands == {"dosar", "sedinte", "nomenclator", "doctor", "selftest", "lege-search", "lege-get", "lege-links", "lege-nomenclator", "lege-latest"}
 
 
@@ -383,7 +383,7 @@ def test_live_soap_checks_fresh_soap_with_pacing(cli, capsys, monkeypatch):
                    get=[Resp(), Resp(text=wsdl)], post=[Resp(text=case), Resp(text=agenda)]) == 0
         assert [row["status"] for row in envelope(capsys)["data"]["checks"]] == ["ok"] * 4
     assert [kind for kind, _ in cli.calls] == ["get", "get", "post", "post"] * 2
-    assert all(b - a >= 10 for a, b in zip(starts, starts[1:]))
+    assert all(b - a >= 10 for a, b in zip(starts, starts[1:], strict=False))
     assert [action for action, _ in sent] == ['"portalquery.just.ro/CautareDosare"', '"portalquery.just.ro/CautareSedinte"'] * 2
     assert "<numarDosar>900001/999/2099</numarDosar>" in sent[0][1]
     assert "<dataSedinta>2025-03-01T00:00:00</dataSedinta><institutie>TribunalulBUCURESTI</institutie>" in sent[1][1]
@@ -440,7 +440,7 @@ def test_optional_variants_warn_and_keep_case(cli, capsys, replacement):
 def test_missing_optional_field_warns_once_per_field(cli, capsys):
     xml = (FIX / "dosar.xml").read_text()
     xml = re.sub(r"<dataPronuntare>[^<]+</dataPronuntare>", "", xml)
-    dosar = re.search(r"<Dosar>.*?</Dosar>", xml, re.S).group(0)
+    dosar = re.findall(r"<Dosar>.*?</Dosar>", xml, re.S)[0]
     xml = xml.replace(dosar, dosar * 3, 1)
     assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=xml)]) == 0
     env = envelope(capsys)
@@ -469,7 +469,7 @@ def test_cache_hit_and_the_text_next_step(cli, capsys):
 
 def test_a_full_single_day_says_it_cannot_be_split(cli, capsys):
     xml = (FIX / "dosar.xml").read_text()
-    row = re.search(r"<Dosar>.*</Dosar>", xml, re.S)[0]
+    row = re.findall(r"<Dosar>.*</Dosar>", xml, re.S)[0]
     assert cli("--json", "dosar", "--from", "2026-01-05", "--to", "2026-01-05", "--split", post=[Resp(text=xml.replace(row, row * 1000))]) == 0
     env = envelope(capsys)
     assert env["data"]["truncated"] and any("on 2026-01-05" in w and "--inst" in w for w in env["warnings"])
@@ -499,6 +499,7 @@ def test_required_field_mutations(cli, mutation):
                 if row is None:
                     continue
                 node = row.find(f"{ns}{field}")
+                assert node is not None
                 if mutation == "remove":
                     row.remove(node)
                 elif mutation == "nil":
@@ -728,7 +729,7 @@ def test_a_cut_list_says_so_in_text_mode(cli, capsys):
     assert lege_run(cli, "lege-search", "--title", "exemplu", "--limit", "2") == 0  # a whole page: the next one is a cursor away
     assert capsys.readouterr().out.splitlines()[-1] == "TRUNCATED: only 2 rows shown; raise --limit, or continue with --cursor 2"
     xml = (FIX / "dosar.xml").read_text()
-    one = re.search(r"<Dosar>.*?</Dosar>", xml, re.S)[0]
+    one = re.findall(r"<Dosar>.*?</Dosar>", xml, re.S)[0]
     assert cli("dosar", "--parte", "x", "--limit", "1", post=[Resp(text=xml.replace(one, one * 2))]) == 0
     assert "TRUNCATED: only 1 rows shown; raise --limit or pass --all (1000 or more dosare: --split)" in capsys.readouterr().out
 
@@ -815,12 +816,12 @@ def test_lege_search_dry_run_sends_nothing(cli, capsys):
 
 def capped_window(cli, monkeypatch):
     """A SOAP service whose every window of more than one day answers the 1000-row cap."""
-    row = re.search(r"<Dosar>.*</Dosar>", (FIX / "dosar.xml").read_text(), re.S)[0]
+    row = re.findall(r"<Dosar>.*</Dosar>", (FIX / "dosar.xml").read_text(), re.S)[0]
     head, tail = (FIX / "dosar.xml").read_text().split(row)
 
-    def post(url, data=None, **kw):
+    def post(url, data=b"", **kw):
         cli.calls.append(("post", url))
-        start, stop = (re.search(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[1] for t in ("dataStart", "dataStop"))
+        start, stop = (re.findall(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[0] for t in ("dataStart", "dataStop"))
         return Resp(text=head + row * (1000 if start < stop else 1) + tail)
     monkeypatch.setattr(cli.mod.requests, "post", post)
 
@@ -889,8 +890,8 @@ def test_dosar_split_reads_every_day_when_the_budget_ends_on_a_one_day_window(cl
     capped_window(cli, monkeypatch)
     post, days = cli.mod.requests.post, set()
 
-    def record(url, data=None, **kw):
-        start, stop = (re.search(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[1] for t in ("dataStart", "dataStop"))
+    def record(url, data=b"", **kw):
+        start, stop = (re.findall(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[0] for t in ("dataStart", "dataStop"))
         if start == stop:
             days.add(start)
         return post(url, data=data, **kw)
@@ -909,10 +910,10 @@ def test_dosar_split_reads_every_day_when_the_budget_ends_on_a_one_day_window(cl
 
 
 def test_dosar_split_cursor_moves_the_first_date_pair_even_inside_the_second(cli, capsys, monkeypatch):
-    def post(url, data=None, **kw):
+    def post(url, data=b"", **kw):
         cli.calls.append(("post", url))
         xml = (FIX / "dosar.xml").read_text()
-        row = re.search(r"<Dosar>.*</Dosar>", xml, re.S)[0]
+        row = re.findall(r"<Dosar>.*</Dosar>", xml, re.S)[0]
         return Resp(text=xml.replace("CautareDosare", "CautareDosare2").replace(row, row * 1000))
     monkeypatch.setattr(cli.mod.requests, "post", post)
     monkeypatch.setattr(cli.mod, "CAP", 2)  # the whole window, 5 January, then the budget ends halving its modification dates
@@ -922,10 +923,10 @@ def test_dosar_split_cursor_moves_the_first_date_pair_even_inside_the_second(cli
 
 def test_dosar_split_limit_that_cuts_rows_already_read_gives_no_cursor(cli, capsys, monkeypatch):
     xml = (FIX / "dosar.xml").read_text()
-    row = re.search(r"<Dosar>.*</Dosar>", xml, re.S)[0]
+    row = re.findall(r"<Dosar>.*</Dosar>", xml, re.S)[0]
 
-    def post(url, data=None, **kw):
-        start, stop = (re.search(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[1] for t in ("dataStart", "dataStop"))
+    def post(url, data=b"", **kw):
+        start, stop = (re.findall(rf"<{t}>(\d{{4}}-\d\d-\d\d)", data.decode())[0] for t in ("dataStart", "dataStop"))
         rows = "".join(row.replace("900001/999/2099", f"{i}{start[-2:]}/999/2099") for i in range(1000 if start < stop else 600))
         return Resp(text=xml.replace(row, rows))
     monkeypatch.setattr(cli.mod.requests, "post", post)
@@ -971,3 +972,17 @@ def test_a_full_issuer_name_wins_over_the_longer_names_that_contain_it(cli, caps
     home = re.sub(r'(<select[^>]*id="EmitentAct"[^>]*>).*?</select>', r'\1<option value="1">Agen?ia X</option><option value="2">Agen?ia X Doi</option></select>', lege_text("home.html"), flags=re.S)
     assert lege_run(cli, "--json", "lege-search", "--issuer", "Agenția X", get=[home, lege_text("results_empty.html")]) == 0
     assert "sectiuneact=1" in cli.calls[-1][1]
+
+
+def test_every_request_is_in_the_count_of_the_site(cli, tmp_path):
+    assert cli("--json", "dosar", "--nr", "900001/999/2099", post=[Resp(text=(FIX / "dosar.xml").read_text())]) == 0
+    assert len(cli.calls) == len(json.loads((tmp_path / "counts/justro.json").read_text())) == 1
+
+
+def test_a_full_request_count_is_busy_and_nothing_is_sent(cli, capsys):
+    from cli_session import pacing
+
+    pacing.CAPS.write_text('{"justro": {"hour": 1}}')
+    pacing.Count("justro").take()  # the hour is full
+    assert cli("--json", "dosar", "--nr", "900001/999/2099") == 5 and cli.calls == []
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "busy"

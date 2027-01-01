@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cli-session` 0.2.0: every request is added to the count the site tools share.
 - A damaged request clock (empty, not a number, `NaN`, infinite or in the future) counts as a request just now: the run waits its normal pause and writes a good one, and `doctor` works (both ended in an error).
 - A cool-down file whose `until` is 0 has ended (it counted as a block).
 - A damaged cool-down file counts as a block (exit 5, with a new cool-down of six hours), and `doctor` reports it; both ended in exit 1 and an end time of `NaN` read as no block.

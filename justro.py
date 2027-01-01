@@ -1,19 +1,44 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests==2.34.2", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@d5cc82c902300fa55abe18c05dacdce4bce75d2e"]
+# dependencies = ["requests==2.34.2", "cli-session @ git+https://github.com/mihailmariusiondev/cli-session@cddc8d076c4f55ae123e18b930176275a1a4174b"]
 # ///
 """portalquery.just.ro (Portal instantelor) read-only SOAP client: cached, rate-limited, JSON envelope."""
-from contextlib import closing
-import argparse, datetime, difflib, email.utils, fcntl, hashlib, html, json, os, re, sqlite3, sys, tempfile, time
+import argparse
+import datetime
+import difflib
+import email.utils
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
 import urllib.robotparser
 import xml.etree.ElementTree as ET
-import requests
-from cli_session import require_installed
-from cli_session.cli import hint
+from contextlib import closing
 
-import justro_lege as lege
-from justro_shape import ENUMS, NS, OPERATIONS, SOAP, WSDL, XSD, missing_optional, schema_errors, soap_records
+import requests
+from cli_session import Busy, require_installed
+from cli_session.cli import hint
+from cli_session.pacing import Count
+
+import justro_lege as lege  # ty: ignore[import-not-found] -- beside this file; ty reads a uv script on its own
+from justro_shape import (  # ty: ignore[import-not-found]
+    ENUMS,
+    NS,
+    OPERATIONS,
+    SOAP,
+    WSDL,
+    XSD,
+    missing_optional,
+    schema_errors,
+    soap_records,
+)
 
 URL = "http://portalquery.just.ro/query.asmx"
 HOME = os.environ.get("JUSTRO_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "justro-cli")
@@ -104,7 +129,7 @@ def out(ok, data=None, error=None, code=0, json_out=True, outcome=None, warnings
         error = {"code": kind, "message": error["message"], "retryable": error.get("retryable", False), "write_happened": False, "next_step": error.get("next_step") or NEXT.get(kind, NEXT["error"])}
     if data and "retrieved_utc" in data:
         data["cache_hit"] = BUDGET["used"] == 0
-    env = {"schema_version": 2, "ok": ok, "outcome": outcome or ("ok" if ok else error["code"]), "exit_code": code, "data": data, "error": error}
+    env = {"schema_version": 2, "ok": ok, "outcome": outcome or ("ok" if ok else (error or {})["code"]), "exit_code": code, "data": data, "error": error}
     if warnings:
         env["warnings"] = warnings
     if json_out:
@@ -114,6 +139,7 @@ def out(ok, data=None, error=None, code=0, json_out=True, outcome=None, warnings
     else:
         if data is not None:
             show(data)
+        assert error  # "ok": false always comes with its error
         print(error["message"], error["next_step"], sep="\n", file=sys.stderr)
     sys.exit(code)
 
@@ -218,6 +244,10 @@ def pace(delay=0, cooldown=COOLDOWN, host="portalquery.just.ro"):
         if BUDGET["used"] >= BUDGET["cap"]:
             raise Budget(f"request budget of {BUDGET['cap']} used up", "local", 1, next_step="run again with the cursor of the result, or pass --all (200 requests)")
         BUDGET["used"] += 1
+        try:
+            Count("justro").take(deadline=time.time() + 120)  # both hosts, in the one total of all programs
+        except Busy as busy:
+            raise Failure(f"{host} is at its request cap until {stamp(busy.until)}; nothing was sent", "busy", 5, True, "wait until then, then run it again") from None
         last = 0 if first and not os.path.getsize(clock.name) else last_request(clock.name)  # opening it made an empty one
         time.sleep(max(0, last + max(delay, 10) - time.time()))
         clock.seek(0)
@@ -575,7 +605,7 @@ def selftest(live, live_soap=False, *, warnings=None):
             xml = (f'<Envelope xmlns="{SOAP[1:-1]}"><Body><{op}Response xmlns="{NS}">'
                    f'<{op}Result><{tag}>{fields}</{tag}></{op}Result></{op}Response></Body></Envelope>')
             command = "dosar" if tag == "Dosar" else "sedinte"
-            check(command, lambda: f"{len(parse_response(op, xml, warnings))} synthetic {tag} row checked")
+            check(command, lambda op=op, xml=xml, tag=tag: f"{len(parse_response(op, xml, warnings))} synthetic {tag} row checked")
     return {"live": live, "checks": checks}
 
 
@@ -766,7 +796,7 @@ def main():
         run()
     except Failure as e:
         out(False, error={"message": str(e), "code": e.kind, "retryable": e.retryable, "next_step": e.next_step}, code=e.code, json_out="--json" in sys.argv)
-    except Exception as e:  # anything unexpected still gets the envelope
+    except Exception as e:  # noqa: BLE001 -- anything unexpected still gets the envelope
         out(False, error={"message": f"{type(e).__name__}: {e}", "code": "error"}, code=1, json_out="--json" in sys.argv)
 
     finally:

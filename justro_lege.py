@@ -14,10 +14,11 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.robotparser
+from typing import Any
 
 import requests
 
-J = None  # the justro module
+J: Any = None  # the justro module
 BASE = "https://legislatie.just.ro"
 HOST = "legislatie.just.ro"
 PER_PAGE = 10  # the site's default result page; the page-size dropdown is never used (rule 16: the traffic of the page as opened)
@@ -145,7 +146,7 @@ def nomenclator(kind, max_age):
 
 def contains(site, user):  # the site's names lost their diacritics to '?': a '?' matches any one character
     s, u = plain(site), plain(user)
-    return any(all(a == b or a == "?" for a, b in zip(s[i:], u)) for i in range(len(s) - len(u) + 1))
+    return any(all(a == b or a == "?" for a, b in zip(s[i:], u, strict=False)) for i in range(len(s) - len(u) + 1))
 
 
 def resolve(kind, value, flag, max_age):
