@@ -615,13 +615,25 @@ EXIT_CODES = {"0": "ok (outcome ok, empty, not_found or truncated)", "1": "local
               "5": "blocked: 401/403, 429 (Retry-After honoured) or challenge write cooldown.json, which stops every later run until it ends; a robots.txt refusal writes none and is re-read when the 24 h robots cache expires"}
 
 
+NOTES = r"""
+
+Using it:
+- Court codes come from `nomenclator institutii` (also category, stage and document codes). `dosar --nr 123/45/2024 --json` (--inst limits it to a court; also --parte, --obiect, --from/--to); `sedinte 2026-01-15 --inst COURT_CODE --json`.
+- The service cuts very large result sets: add --split. Output stops at a row cap unless --all or --split; --fields numar,stadiu trims rows. A run has a request cap (higher with --all), then next_cursor: pass it to --cursor (--split: a start date; lege-search: a result page); --dry-run prints the estimate.
+- Laws: `lege-search --type LEGE --number 287/2009` (also --title, --text with --and/--or, --in-force-on, --issuer; names or ids from `lege-nomenclator`). `lege-get ID --text`: --at YYYY-MM-DD gives the version in force that day, --out FILE saves the whole text. The text is cut unless --max-chars 0: never search a truncated answer as if it were the whole act. A law that publishes a code is followed to the code (followed_from is the id asked for, id the act read). The text is informative; only the printed Monitorul Oficial is authentic.
+- Cite source_url, source_op and retrieved_utc. An empty result means absent from the returned records.
+- `selftest` is offline, --live sends GETs. Exit 5: refused or cooling down; check `doctor` and stop until it ends.
+- Read ok, outcome, exit_code and next_step, not the message text. A wrong flag exits 2 with the corrected command.
+- In a pipe use `set -o pipefail`; never `| head -c` the JSON: use jq or --limit."""
+
+
 def run():
     common = Parser(add_help=False, argument_default=argparse.SUPPRESS)  # also valid after the subcommand; SUPPRESS keeps a value given before it
     common.add_argument("--json", action="store_true", help="JSON envelope on stdout (default: text)")
     common.add_argument("--fresh", action="store_true", help="ignore the cache (same as --max-age 0)")
     common.add_argument("--max-age", type=int, help="cache freshness in seconds (default 86400)")
-    ap = Parser(parents=[common], description="Read-only client for portalquery.just.ro (dosare and court sessions). Data is sparse before about 2018 (see README). --json, --fresh and --max-age work before or after the command.",
-                epilog="Exit codes: 0 ok, 1 local failure, 2 usage, 3 not used, 4 upstream (network/5xx retryable, SOAP fault), 5 blocked (403/429/challenge with cool-down; robots.txt refusal without). Cache: $JUSTRO_HOME or ${XDG_DATA_HOME:-~/.local/share}/justro-cli.")
+    ap = Parser(parents=[common], description="Read-only client for portalquery.just.ro (dosare and court sessions). Data is sparse before about 2018 (see README). --json, --fresh and --max-age work before or after the command.", formatter_class=argparse.RawDescriptionHelpFormatter,
+                epilog="Exit codes: 0 ok, 1 local failure, 2 usage, 3 not used, 4 upstream (network/5xx retryable, SOAP fault), 5 blocked (403/429/challenge with cool-down; robots.txt refusal without). Cache: $JUSTRO_HOME or ${XDG_DATA_HOME:-~/.local/share}/justro-cli." + NOTES)
     ROOT[:] = [ap]
     sub = ap.add_subparsers(dest="cmd", required=True, parser_class=Parser)
     d = sub.add_parser("dosar", parents=[common], help="search by number, party name, object and/or date windows; >=1000 hits are truncated by the service, use --split")
